@@ -25,6 +25,7 @@ from src.database import (
 )
 from src.modeling import RESULT_LABELS, predict_upcoming
 from src.sources import DataSourceError, normalize_team_key
+from src.transform import summarize_odds_value
 from src.workflow import (
     link_odds_snapshots_to_fixtures,
     list_soccer_sports,
@@ -511,9 +512,8 @@ def _calibration_chart(predictions: pd.DataFrame) -> go.Figure:
     return figure
 
 
-def _odds_display(
+def _latest_odds_snapshots(
     odds: pd.DataFrame,
-    forecasts: pd.DataFrame,
     fixtures: pd.DataFrame,
 ) -> pd.DataFrame:
     if odds.empty:
@@ -526,7 +526,16 @@ def _odds_display(
         )
         .copy()
     )
-    latest = link_odds_snapshots_to_fixtures(latest, fixtures)
+    return link_odds_snapshots_to_fixtures(latest, fixtures)
+
+
+def _add_model_probabilities(
+    latest: pd.DataFrame,
+    forecasts: pd.DataFrame,
+) -> pd.DataFrame:
+    if latest.empty:
+        return pd.DataFrame()
+    latest = latest.copy()
     forecast_by_source = (
         forecasts.set_index("source_id").to_dict(orient="index")
         if not forecasts.empty
@@ -562,6 +571,16 @@ def _odds_display(
     latest["model_market_difference"] = (
         latest["model_probability"] - latest["no_vig_probability"]
     )
+    latest["bookmaker_display"] = latest["bookmaker_title"].fillna(
+        latest["bookmaker"]
+    )
+    return latest
+
+
+def _odds_display(latest: pd.DataFrame) -> pd.DataFrame:
+    if latest.empty:
+        return pd.DataFrame()
+    latest = latest.copy()
     latest["kickoff_colombia"] = pd.to_datetime(
         latest["commence_time"], errors="coerce", utc=True
     ).dt.tz_convert("America/Bogota")
@@ -572,9 +591,6 @@ def _odds_display(
         latest["retrieved_at"], errors="coerce", utc=True
     ).dt.tz_convert("America/Bogota")
     latest["match"] = latest["home_team"] + " vs " + latest["away_team"]
-    latest["bookmaker_display"] = latest["bookmaker_title"].fillna(
-        latest["bookmaker"]
-    )
     return latest.rename(
         columns={
             "kickoff_colombia": "Inicio (Colombia)",
@@ -661,7 +677,59 @@ def _render_odds_panel(
         if odds.empty:
             st.info("Todavía no hay snapshots de cuotas guardados.")
         else:
-            display = _odds_display(odds, forecasts, fixtures)
+            latest = _add_model_probabilities(
+                _latest_odds_snapshots(odds, fixtures),
+                forecasts,
+            )
+            display = _odds_display(latest)
+            quick_read = summarize_odds_value(latest)
+            quick_read["Mejor Cuota (Casa)"] = quick_read.apply(
+                lambda row: (
+                    f"{row['best_decimal_odds']:.2f} ({row['best_bookmakers']})"
+                    if row["best_bookmakers"]
+                    else f"{row['best_decimal_odds']:.2f}"
+                ),
+                axis=1,
+            )
+            quick_read["Prob. Mercado (sin margen)"] = quick_read[
+                "market_probability"
+            ].map(lambda value: f"{value:.2%}" if pd.notna(value) else "—")
+            quick_read["Prob. Tu Modelo"] = quick_read["model_probability"].map(
+                lambda value: f"{value:.2%}" if pd.notna(value) else "—"
+            )
+            quick_read["Diferencia"] = quick_read["probability_edge"].map(
+                lambda value: f"{value * 100:+.2f} pp" if pd.notna(value) else "—"
+            )
+            quick_read["Valor Esperado (EV)"] = quick_read[
+                "expected_value_pct"
+            ].map(lambda value: f"{value:+.1f}%" if pd.notna(value) else "—")
+            quick_read = quick_read.rename(
+                columns={
+                    "match": "Partido",
+                    "selection_status": "Selección con valor",
+                    "quick_read": "Lectura rápida",
+                }
+            ).loc[
+                :,
+                [
+                    "Partido",
+                    "Selección con valor",
+                    "Mejor Cuota (Casa)",
+                    "Prob. Mercado (sin margen)",
+                    "Prob. Tu Modelo",
+                    "Diferencia",
+                    "Valor Esperado (EV)",
+                    "Lectura rápida",
+                ],
+            ]
+            st.subheader("Lectura rápida por selección 1X2")
+            st.caption(
+                "El mercado es la mediana de probabilidades sin margen entre casas; "
+                "la cuota es la mejor observada. EV = (probabilidad del modelo × "
+                "cuota) − 1. EV positivo es una estimación experimental, no una "
+                "recomendación ni garantía de resultado."
+            )
+            st.dataframe(quick_read, hide_index=True, width="stretch")
             st.dataframe(
                 display,
                 hide_index=True,

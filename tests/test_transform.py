@@ -7,6 +7,7 @@ from src.transform import (
     estimate_poisson_probabilities,
     evaluate_value_bets,
     normalize_odds,
+    summarize_odds_value,
 )
 
 
@@ -213,6 +214,57 @@ class ValueBetTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Faltan probabilidades"):
             evaluate_value_bets(odds, model)
+
+    def test_summarizes_all_outcomes_with_median_market_and_best_odds(self):
+        odds = pd.DataFrame(
+            [
+                {
+                    "sport_key": "soccer_test",
+                    "provider_event_id": "event-1",
+                    "commence_time": "2026-12-10T20:00:00Z",
+                    "home_team": "PSV",
+                    "away_team": "Atlético Madrid",
+                    "outcome": outcome,
+                    "bookmaker": bookmaker,
+                    "bookmaker_display": bookmaker,
+                    "decimal_odds": price,
+                    "no_vig_probability": market_probability,
+                    "model_probability": model_probability,
+                }
+                for outcome, model_probability, quotes in [
+                    ("PSV", 0.5178, [
+                        ("Betfair", 3.65, 0.26),
+                        ("Matchbook", 3.65, 0.28),
+                    ]),
+                    ("Draw", 0.2, [
+                        ("Betfair", 3.2, 0.30),
+                        ("Matchbook", 3.1, 0.32),
+                    ]),
+                    ("Atlético Madrid", 0.2822, [
+                        ("Betfair", 2.3, 0.44),
+                        ("Matchbook", 2.4, 0.40),
+                    ]),
+                ]
+                for bookmaker, price, market_probability in quotes
+            ]
+        )
+
+        result = summarize_odds_value(odds).set_index("outcome")
+
+        self.assertEqual(len(result), 3)
+        self.assertAlmostEqual(result.loc["PSV", "best_decimal_odds"], 3.65)
+        self.assertEqual(result.loc["PSV", "best_bookmakers"], "Betfair / Matchbook")
+        self.assertAlmostEqual(result.loc["PSV", "market_probability"], 0.27)
+        self.assertAlmostEqual(result.loc["PSV", "probability_edge"], 0.2478)
+        self.assertAlmostEqual(result.loc["PSV", "expected_value_pct"], 88.997)
+        self.assertEqual(
+            result.loc["PSV", "quick_read"],
+            "Mayor EV positivo del partido; estimación experimental",
+        )
+        self.assertEqual(
+            result.loc["Draw", "selection_status"],
+            "Draw (EV no positivo)",
+        )
 
 
 if __name__ == "__main__":

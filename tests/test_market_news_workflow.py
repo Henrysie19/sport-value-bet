@@ -73,7 +73,7 @@ class MarketNewsWorkflowTests(unittest.TestCase):
         odds.loc[0, "away_team"] = "Millonarios"
         self.assertTrue(link_odds_to_fixtures(odds, self.fixtures)["source_id"].isna().all())
 
-    def test_links_prefixed_team_names_and_existing_unmatched_snapshots(self):
+    def test_links_team_name_variants_and_existing_unmatched_snapshots(self):
         fixtures = pd.DataFrame(
             [
                 {
@@ -87,6 +87,12 @@ class MarketNewsWorkflowTests(unittest.TestCase):
                     "commence_time": "2026-12-09T20:00:00Z",
                     "home_team": "FC Arsenal",
                     "away_team": "Real Madrid",
+                },
+                {
+                    "source_id": "openligadb:87494",
+                    "commence_time": "2026-12-09T20:00:00Z",
+                    "home_team": "LASK",
+                    "away_team": "Fenerbahçe SK",
                 },
             ]
         )
@@ -108,6 +114,14 @@ class MarketNewsWorkflowTests(unittest.TestCase):
                     "home_team": "Arsenal",
                     "away_team": "Real Madrid",
                 },
+                {
+                    "source_id": None,
+                    "sport_key": "soccer_uefa_champs_league",
+                    "provider_event_id": "odds-lask",
+                    "commence_time": "2026-12-09T20:00:00Z",
+                    "home_team": "LASK",
+                    "away_team": "Fenerbahce",
+                },
             ]
         )
 
@@ -115,7 +129,7 @@ class MarketNewsWorkflowTests(unittest.TestCase):
 
         self.assertEqual(
             linked["source_id"].tolist(),
-            ["openligadb:87480", "openligadb:87489"],
+            ["openligadb:87480", "openligadb:87489", "openligadb:87494"],
         )
         self.assertTrue(snapshots["source_id"].isna().all())
 

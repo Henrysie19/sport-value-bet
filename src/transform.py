@@ -65,6 +65,21 @@ VALUE_COLUMNS = (
     "expected_value_pct",
     "is_value_bet",
 )
+QUICK_READ_COLUMNS = (
+    "event_id",
+    "sport_key",
+    "commence_time",
+    "match",
+    "outcome",
+    "selection_status",
+    "best_decimal_odds",
+    "best_bookmakers",
+    "market_probability",
+    "model_probability",
+    "probability_edge",
+    "expected_value_pct",
+    "quick_read",
+)
 
 
 def normalize_odds(events: Iterable[Mapping[str, Any]]) -> pd.DataFrame:
@@ -419,6 +434,131 @@ def evaluate_value_bets(odds: pd.DataFrame, model_probabilities: pd.DataFrame) -
     result["expected_value_pct"] = result["expected_value"] * 100
     result["is_value_bet"] = result["expected_value"] > 0
     return result
+
+
+def summarize_odds_value(odds: pd.DataFrame) -> pd.DataFrame:
+    """Resume cada resultado con mediana de mercado, mejor cuota y EV del modelo."""
+    required = (
+        "sport_key",
+        "provider_event_id",
+        "commence_time",
+        "home_team",
+        "away_team",
+        "outcome",
+        "bookmaker",
+        "bookmaker_display",
+        "decimal_odds",
+        "no_vig_probability",
+        "model_probability",
+    )
+    _require_columns(odds, required, "cuotas para lectura rápida")
+    if odds.empty:
+        return pd.DataFrame(columns=QUICK_READ_COLUMNS)
+
+    records: list[dict[str, Any]] = []
+    for (sport_key, provider_event_id), event in odds.groupby(
+        ["sport_key", "provider_event_id"],
+        sort=False,
+        dropna=False,
+    ):
+        event_id = f"{sport_key}:{provider_event_id}"
+        for outcome, outcome_rows in event.groupby("outcome", sort=False, dropna=False):
+            bookmaker_rows = outcome_rows.drop_duplicates("bookmaker", keep="last")
+            market_probability = float(bookmaker_rows["no_vig_probability"].median())
+            best_decimal_odds = float(outcome_rows["decimal_odds"].max())
+            best_rows = outcome_rows.loc[
+                outcome_rows["decimal_odds"].map(
+                    lambda value: math.isclose(
+                        float(value), best_decimal_odds, rel_tol=0, abs_tol=1e-9
+                    )
+                )
+            ]
+            best_bookmakers = " / ".join(
+                sorted(best_rows["bookmaker_display"].dropna().astype(str).unique())
+            )
+            model_values = outcome_rows["model_probability"].dropna().astype(float)
+            if not model_values.empty and not model_values.map(
+                lambda value: math.isclose(
+                    value, float(model_values.iloc[0]), rel_tol=0, abs_tol=1e-9
+                )
+            ).all():
+                raise ValueError(
+                    f"Probabilidades del modelo inconsistentes para {event_id}, {outcome}."
+                )
+            records.append(
+                {
+                    "event_id": event_id,
+                    "sport_key": sport_key,
+                    "commence_time": outcome_rows["commence_time"].iloc[0],
+                    "match": (
+                        f"{outcome_rows['home_team'].iloc[0]} vs "
+                        f"{outcome_rows['away_team'].iloc[0]}"
+                    ),
+                    "outcome": outcome,
+                    "best_decimal_odds": best_decimal_odds,
+                    "best_bookmakers": best_bookmakers,
+                    "market_probability": market_probability,
+                    "model_probability": (
+                        float(model_values.iloc[0]) if not model_values.empty else math.nan
+                    ),
+                }
+            )
+
+    summary = pd.DataFrame(records)
+    with_model = summary["model_probability"].notna()
+    summary["probability_edge"] = math.nan
+    summary["expected_value_pct"] = math.nan
+    summary["is_value_bet"] = pd.Series(pd.NA, index=summary.index, dtype="boolean")
+    if with_model.any():
+        scored = evaluate_value_bets(
+            summary.loc[
+                with_model,
+                ["event_id", "outcome", "best_decimal_odds", "market_probability"],
+            ].rename(
+                columns={
+                    "best_decimal_odds": "decimal_odds",
+                    "market_probability": "no_vig_probability",
+                }
+            ).assign(market="h2h"),
+            summary.loc[with_model, ["event_id", "outcome", "model_probability"]],
+        )
+        score_columns = [
+            "probability_edge",
+            "expected_value_pct",
+            "is_value_bet",
+        ]
+        summary.loc[with_model, score_columns] = scored[score_columns].to_numpy()
+
+    positive = summary.loc[summary["expected_value_pct"] > 0]
+    best_ev_by_event = positive.groupby("event_id")["expected_value_pct"].max().to_dict()
+    selections: list[str] = []
+    readings: list[str] = []
+    for row in summary.itertuples(index=False):
+        if pd.isna(row.model_probability):
+            selections.append(f"{row.outcome} (sin modelo)")
+            readings.append("Sin pronóstico 1X2 enlazado")
+        elif row.expected_value_pct <= 0:
+            selections.append(f"{row.outcome} (EV no positivo)")
+            readings.append("EV no positivo según el modelo")
+        else:
+            selections.append(f"{row.outcome} (EV positivo)")
+            if math.isclose(
+                row.expected_value_pct,
+                best_ev_by_event[row.event_id],
+                rel_tol=0,
+                abs_tol=1e-9,
+            ):
+                readings.append("Mayor EV positivo del partido; estimación experimental")
+            else:
+                readings.append("EV positivo según el modelo experimental")
+    summary["selection_status"] = selections
+    summary["quick_read"] = readings
+    return summary.loc[:, QUICK_READ_COLUMNS].sort_values(
+        ["expected_value_pct", "commence_time"],
+        ascending=[False, True],
+        na_position="last",
+        ignore_index=True,
+    )
 
 
 def _require_columns(frame: pd.DataFrame, columns: Iterable[str], label: str) -> None:

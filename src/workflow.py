@@ -60,7 +60,7 @@ def list_soccer_sports() -> list[dict[str, object]]:
 
 def _odds_team_key(name: str) -> str:
     key = normalize_team_key(name)
-    return key.removeprefix("fc ")
+    return key.removeprefix("fc ").removesuffix(" sk")
 
 
 def link_odds_to_fixtures(
