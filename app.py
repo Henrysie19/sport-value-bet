@@ -311,7 +311,7 @@ def _highlight_result_rows(row: pd.Series) -> list[str]:
     if pd.isna(actual_result) or pd.isna(predicted_result):
         return empty_style
     if actual_result != predicted_result:
-        return empty_style
+        return [f"background-color: #f8d7da"] * len(row)
     exact_score = row.get("Marcador real") == row.get("Marcador predicho")
     color = "#82d28b" if exact_score else "#e2f2e4"
     return [f"background-color: {color}"] * len(row)
@@ -473,7 +473,8 @@ def _render_manual_results(
         width="stretch",
     )
     st.caption(
-        "Verde claro: acierto 1X2. Verde intenso: acierto 1X2 y del marcador exacto. "
+        "Rojo claro: pronóstico 1X2 incorrecto. Verde claro: acierto 1X2. "
+        "Verde intenso: acierto 1X2 y del marcador exacto. "
         "El marcador exacto es una estimación Poisson independiente del clasificador 1X2."
     )
 
