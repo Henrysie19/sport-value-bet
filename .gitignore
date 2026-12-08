@@ -1,0 +1,12 @@
+.env
+/BITACORA_LOCAL.md
+/borrar
+.venv/
+.venv_*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+data/
+.soccerdata/data/
+.soccerdata/logs/

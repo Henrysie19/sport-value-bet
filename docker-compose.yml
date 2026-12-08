@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sport_value_bet_db
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_USER: ${SPORTS_POSTGRES_USER:?Set SPORTS_POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${SPORTS_POSTGRES_PASSWORD:?Set SPORTS_POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${SPORTS_POSTGRES_DB:?Set SPORTS_POSTGRES_DB in .env}
+    ports:
+      - "127.0.0.1:${SPORTS_POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - sport_value_bet_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  sport_value_bet_postgres_data:
+    name: sport_value_bet_postgres_data

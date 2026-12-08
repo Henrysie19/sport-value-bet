@@ -1,0 +1,999 @@
+"""Dashboard Streamlit de fixtures y backtesting 1X2."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+from sklearn.metrics import confusion_matrix
+from sqlalchemy.exc import SQLAlchemyError
+
+from src.database import (
+    create_schema,
+    read_fixtures,
+    read_forecasts,
+    read_historical_matches,
+    read_match_news,
+    read_match_outcomes,
+    read_odds_snapshots,
+    read_team_venues,
+    save_match_outcomes,
+    insert_forecasts_once,
+)
+from src.modeling import RESULT_LABELS, predict_upcoming
+from src.sources import DataSourceError, normalize_team_key
+from src.workflow import (
+    list_soccer_sports,
+    refresh_fixtures,
+    refresh_match_news,
+    refresh_odds,
+    refresh_team_venues,
+    validate_history,
+)
+
+
+st.set_page_config(
+    page_title="Sport Value Bet | Predictor 1X2",
+    page_icon="⚽",
+    layout="wide",
+)
+
+
+def _initialize_database() -> bool:
+    try:
+        create_schema()
+        return True
+    except (RuntimeError, SQLAlchemyError) as exc:
+        st.error(f"No se pudo conectar con PostgreSQL: {exc}")
+        st.code(
+            "Copy-Item .env.example .env\n"
+            "docker compose up -d postgres\n"
+            "uv run python -m src.pipeline ingest-history",
+            language="powershell",
+        )
+        return False
+
+
+def _refresh_fixtures() -> None:
+    try:
+        fixtures, saved = refresh_fixtures()
+        history = read_historical_matches()
+        predictions = predict_upcoming(history, fixtures) if not history.empty else pd.DataFrame()
+        forecasts_saved = insert_forecasts_once(predictions)
+        st.session_state["fixture_refresh_error"] = None
+        st.session_state["fixture_refresh_message"] = (
+            f"Consulta completada: {len(fixtures)} partidos disponibles, "
+            f"{saved} insertados/actualizados; "
+            f"{forecasts_saved} pronósticos prepartido nuevos guardados."
+        )
+        st.session_state["fixture_forecast_warning"] = (
+            "No hay historial suficiente para generar pronósticos."
+            if history.empty
+            else None
+        )
+    except (DataSourceError, RuntimeError, SQLAlchemyError, ValueError) as exc:
+        st.session_state["fixture_refresh_error"] = str(exc)
+        st.session_state["fixture_refresh_message"] = None
+        st.session_state["fixture_forecast_warning"] = None
+
+
+def _refresh_venues(retry_unmatched: bool) -> None:
+    try:
+        saved, unmatched, errors, remaining = refresh_team_venues(
+            limit=20,
+            retry_unmatched=retry_unmatched,
+        )
+        st.session_state["venue_refresh_error"] = None
+        st.session_state["venue_refresh_summary"] = (
+            f"Perfiles procesados: {saved}; coincidencias exactas no encontradas: "
+            f"{len(unmatched)}; equipos pendientes: {remaining}."
+        )
+        st.session_state["venue_refresh_unmatched"] = unmatched
+        st.session_state["venue_refresh_errors"] = errors
+    except (RuntimeError, SQLAlchemyError, ValueError) as exc:
+        st.session_state["venue_refresh_error"] = str(exc)
+        st.session_state["venue_refresh_summary"] = None
+
+
+def _load_odds_sports() -> None:
+    try:
+        sports = list_soccer_sports()
+        st.session_state["odds_sports"] = sports
+        st.session_state["odds_sports_error"] = None
+        st.session_state["odds_sports_message"] = (
+            f"Ligas de fútbol disponibles: {len(sports)}."
+        )
+    except (RuntimeError, ValueError) as exc:
+        st.session_state["odds_sports"] = []
+        st.session_state["odds_sports_error"] = str(exc)
+        st.session_state["odds_sports_message"] = None
+
+
+def _refresh_odds(sport_key: str, region: str) -> None:
+    try:
+        odds, saved, usage, matched = refresh_odds(sport_key, region=region)
+        st.session_state["odds_refresh_error"] = None
+        st.session_state["odds_refresh_summary"] = (
+            f"Resultados de cuotas: {len(odds)}; snapshots guardados: {saved}; "
+            f"eventos vinculados a partidos locales: {matched}. "
+            f"Crédito de esta consulta: {usage.requests_last}; "
+            f"créditos restantes: {usage.requests_remaining}."
+        )
+    except (RuntimeError, SQLAlchemyError, ValueError) as exc:
+        st.session_state["odds_refresh_error"] = str(exc)
+        st.session_state["odds_refresh_summary"] = None
+
+
+def _refresh_news(source_id: str) -> None:
+    try:
+        articles, saved, query = refresh_match_news(source_id)
+        st.session_state["news_refresh_error"] = None
+        st.session_state["news_refresh_source_id"] = source_id
+        st.session_state["news_refresh_summary"] = (
+            f"Noticias recibidas: {len(articles)}; artículos nuevos/actualizados: "
+            f"{saved}. Búsqueda: {query}"
+        )
+    except (RuntimeError, SQLAlchemyError, ValueError) as exc:
+        st.session_state["news_refresh_error"] = str(exc)
+        st.session_state["news_refresh_source_id"] = source_id
+        st.session_state["news_refresh_summary"] = None
+
+
+def _upcoming_table(
+    fixtures: pd.DataFrame,
+    forecasts: pd.DataFrame,
+) -> pd.DataFrame:
+    if fixtures.empty:
+        return pd.DataFrame()
+    now = pd.Timestamp(datetime.now(timezone.utc))
+    upcoming = fixtures.copy()
+    upcoming["commence_time"] = pd.to_datetime(
+        upcoming["commence_time"], errors="coerce", utc=True
+    )
+    upcoming = upcoming.loc[upcoming["commence_time"] > now].copy()
+    if upcoming.empty:
+        return upcoming
+
+    if not forecasts.empty:
+        forecast_view = forecasts.copy()
+        forecast_view["predicted_score"] = forecast_view.apply(
+            lambda row: (
+                f"{int(row['predicted_home_goals'])}-{int(row['predicted_away_goals'])}"
+                if pd.notna(row["predicted_home_goals"])
+                and pd.notna(row["predicted_away_goals"])
+                else pd.NA
+            ),
+            axis=1,
+        )
+        upcoming = upcoming.merge(
+            forecast_view,
+            on="source_id",
+            how="left",
+            validate="one_to_one",
+        )
+    upcoming["predicted_result"] = upcoming.get("predicted_result", pd.NA)
+    if "history_through" not in upcoming:
+        upcoming["history_through"] = pd.NaT
+    history_day = pd.to_datetime(
+        upcoming["history_through"], errors="coerce", utc=True
+    )
+    upcoming["history_age_days"] = (
+        upcoming["commence_time"] - history_day
+    ).dt.days
+    upcoming["stale_history_warning"] = upcoming["history_age_days"] > 365
+    for label in RESULT_LABELS:
+        column = f"{label}_probability"
+        if column not in upcoming:
+            upcoming[column] = pd.NA
+
+    upcoming["kickoff_colombia"] = upcoming["commence_time"].dt.tz_convert(
+        "America/Bogota"
+    )
+    available = upcoming["predicted_result"].notna()
+    if not available.any():
+        st.info(
+            "No hay pronósticos guardados para los fixtures disponibles. "
+            "Usa «Actualizar fixtures ahora» para generar los que permita el historial."
+        )
+    if upcoming["stale_history_warning"].fillna(False).any():
+        st.warning(
+            "Algunas competiciones solo tienen historial antiguo (>365 días). "
+            "Sus probabilidades deben interpretarse con cautela."
+        )
+    return upcoming
+
+
+def _filter_fixtures(fixtures: pd.DataFrame) -> pd.DataFrame:
+    if fixtures.empty:
+        return fixtures.copy()
+    filtered = fixtures.copy()
+    filtered["commence_time"] = pd.to_datetime(
+        filtered["commence_time"], errors="coerce", utc=True
+    )
+    filtered = filtered.loc[filtered["commence_time"].notna()].copy()
+    if filtered.empty:
+        return filtered
+
+    st.subheader("Filtros de partidos")
+    competitions = sorted(filtered["competition"].dropna().unique())
+    selected_competitions = st.multiselect(
+        "Ligas",
+        options=competitions,
+        default=competitions,
+        key="fixture_competition_filter",
+    )
+    filtered = filtered.loc[filtered["competition"].isin(selected_competitions)]
+    if filtered.empty:
+        st.info("No hay partidos en las ligas seleccionadas.")
+        return filtered
+
+    local_dates = filtered["commence_time"].dt.tz_convert("America/Bogota").dt.date
+    start_date, end_date = st.date_input(
+        "Rango de fechas (hora de Colombia)",
+        value=(min(local_dates), max(local_dates)),
+        key="fixture_date_filter",
+    )
+    filtered_dates = filtered["commence_time"].dt.tz_convert(
+        "America/Bogota"
+    ).dt.date
+    filtered = filtered.loc[
+        filtered_dates.between(start_date, end_date)
+    ].copy()
+    if filtered.empty:
+        st.info("No hay partidos dentro del rango de fechas seleccionado.")
+        return filtered
+
+    teams = sorted(
+        set(filtered["home_team"].dropna()) | set(filtered["away_team"].dropna())
+    )
+    selected_teams = st.multiselect(
+        "Equipos (local o visitante)",
+        options=teams,
+        key="fixture_team_filter",
+    )
+    if selected_teams:
+        filtered = filtered.loc[
+            filtered["home_team"].isin(selected_teams)
+            | filtered["away_team"].isin(selected_teams)
+        ].copy()
+    if filtered.empty:
+        st.info("No hay partidos para los equipos seleccionados.")
+        return filtered
+
+    labels = {
+        row.source_id: (
+            f"{row.commence_time.tz_convert('America/Bogota'):%Y-%m-%d %H:%M} | "
+            f"{row.competition} | {row.home_team} vs {row.away_team} "
+            f"({row.source_id})"
+        )
+        for row in filtered.itertuples(index=False)
+    }
+    selected_match = st.selectbox(
+        "Partido específico",
+        options=["Todos", *labels.values()],
+        key="fixture_match_filter",
+    )
+    if selected_match != "Todos":
+        selected_id = next(
+            source_id for source_id, label in labels.items() if label == selected_match
+        )
+        filtered = filtered.loc[filtered["source_id"] == selected_id].copy()
+    return filtered
+
+
+def _result_name(home_goals: object, away_goals: object) -> str | None:
+    if pd.isna(home_goals) or pd.isna(away_goals):
+        return None
+    if home_goals > away_goals:
+        return "Gana local"
+    if home_goals == away_goals:
+        return "Empate"
+    return "Gana visitante"
+
+
+def _highlight_result_rows(row: pd.Series) -> list[str]:
+    empty_style = [""] * len(row)
+    actual_result = row.get("Resultado real")
+    predicted_result = row.get("Resultado estimado")
+    if pd.isna(actual_result) or pd.isna(predicted_result):
+        return empty_style
+    if actual_result != predicted_result:
+        return empty_style
+    exact_score = row.get("Marcador real") == row.get("Marcador predicho")
+    color = "#82d28b" if exact_score else "#e2f2e4"
+    return [f"background-color: {color}"] * len(row)
+
+
+def _render_manual_results(
+    fixtures: pd.DataFrame,
+    forecasts: pd.DataFrame,
+    outcomes: pd.DataFrame,
+) -> None:
+    now = pd.Timestamp(datetime.now(timezone.utc))
+    past = fixtures.loc[fixtures["commence_time"] <= now].copy()
+    st.subheader("Marcadores reales y aciertos")
+    if past.empty:
+        st.info("Aún no hay partidos pasados disponibles para registrar marcadores.")
+        return
+
+    predictions = forecasts.drop(
+        columns=["updated_at", "model_generated_at"], errors="ignore"
+    )
+    results = past.merge(predictions, on="source_id", how="left", validate="one_to_one")
+    results = results.merge(
+        outcomes.loc[:, ["source_id", "actual_home_goals", "actual_away_goals"]],
+        on="source_id",
+        how="left",
+        validate="one_to_one",
+    )
+    results["kickoff_colombia"] = results["commence_time"].dt.tz_convert(
+        "America/Bogota"
+    )
+    results["predicted_score"] = results.apply(
+        lambda row: (
+            f"{int(row['predicted_home_goals'])}-{int(row['predicted_away_goals'])}"
+            if pd.notna(row.get("predicted_home_goals"))
+            and pd.notna(row.get("predicted_away_goals"))
+            else pd.NA
+        ),
+        axis=1,
+    )
+    results["actual_result"] = results.apply(
+        lambda row: _result_name(
+            row["actual_home_goals"], row["actual_away_goals"]
+        ),
+        axis=1,
+    )
+    results["actual_score"] = results.apply(
+        lambda row: (
+            f"{int(row['actual_home_goals'])}-{int(row['actual_away_goals'])}"
+            if pd.notna(row["actual_home_goals"])
+            and pd.notna(row["actual_away_goals"])
+            else pd.NA
+        ),
+        axis=1,
+    )
+    editable = results.loc[
+        :,
+        [
+            "source_id",
+            "kickoff_colombia",
+            "competition",
+            "home_team",
+            "away_team",
+            "predicted_result",
+            "predicted_score",
+            "actual_home_goals",
+            "actual_away_goals",
+            "actual_result",
+            "actual_score",
+        ],
+    ].rename(
+        columns={
+            "kickoff_colombia": "Inicio (Colombia)",
+            "competition": "Liga",
+            "home_team": "Local",
+            "away_team": "Visitante",
+            "predicted_result": "Resultado estimado",
+            "predicted_score": "Marcador predicho",
+            "actual_home_goals": "Goles local",
+            "actual_away_goals": "Goles visitante",
+            "actual_result": "Resultado real",
+            "actual_score": "Marcador real",
+        }
+    )
+    editor_revision = st.session_state.get("outcome_editor_revision", 0)
+    edited = st.data_editor(
+        editable,
+        key=f"manual_outcomes_editor_{editor_revision}",
+        hide_index=True,
+        width="stretch",
+        num_rows="fixed",
+        disabled=[
+            "source_id",
+            "Inicio (Colombia)",
+            "Liga",
+            "Local",
+            "Visitante",
+            "Resultado estimado",
+            "Marcador predicho",
+            "Resultado real",
+            "Marcador real",
+        ],
+        column_config={
+            "source_id": None,
+            "Goles local": st.column_config.NumberColumn(
+                "Goles local", min_value=0, step=1, format="%d"
+            ),
+            "Goles visitante": st.column_config.NumberColumn(
+                "Goles visitante", min_value=0, step=1, format="%d"
+            ),
+        },
+    )
+    if st.button("Guardar marcadores reales", key="save_match_outcomes"):
+        changes = edited.loc[
+            :, ["source_id", "Goles local", "Goles visitante"]
+        ].rename(
+            columns={
+                "Goles local": "actual_home_goals",
+                "Goles visitante": "actual_away_goals",
+            }
+        )
+        try:
+            saved, cleared = save_match_outcomes(changes)
+        except (SQLAlchemyError, ValueError) as exc:
+            st.error(f"No se pudieron guardar los marcadores: {exc}")
+        else:
+            st.success(
+                f"Marcadores guardados: {saved}; anotaciones eliminadas: {cleared}."
+            )
+            st.session_state["outcome_editor_revision"] = editor_revision + 1
+            st.rerun()
+
+    results["Resultado estimado"] = results["predicted_result"].fillna("")
+    results["Marcador predicho"] = results["predicted_score"].fillna("")
+    results["Resultado real"] = results["actual_result"].fillna("")
+    results["Marcador real"] = results["actual_score"].fillna("")
+    styled = results.rename(
+        columns={
+            "kickoff_colombia": "Inicio (Colombia)",
+            "competition": "Liga",
+            "home_team": "Local",
+            "away_team": "Visitante",
+        }
+    ).loc[
+        :,
+        [
+            "Inicio (Colombia)",
+            "Liga",
+            "Local",
+            "Visitante",
+            "Resultado estimado",
+            "Marcador predicho",
+            "Resultado real",
+            "Marcador real",
+        ],
+    ]
+    st.dataframe(
+        styled.style.apply(_highlight_result_rows, axis=1),
+        hide_index=True,
+        width="stretch",
+    )
+    st.caption(
+        "Verde claro: acierto 1X2. Verde intenso: acierto 1X2 y del marcador exacto. "
+        "El marcador exacto es una estimación Poisson independiente del clasificador 1X2."
+    )
+
+
+def _calibration_chart(predictions: pd.DataFrame) -> go.Figure:
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=[0, 1],
+            y=[0, 1],
+            mode="lines",
+            name="Calibración ideal",
+            line={"dash": "dash", "color": "gray"},
+        )
+    )
+    edges = [index / 5 for index in range(6)]
+    for label, result in zip(RESULT_LABELS, (0, 1, 2)):
+        probabilities = predictions[f"{label}_probability"].astype(float)
+        observed = predictions["target"].astype(int).eq(result)
+        bins = pd.cut(probabilities, bins=edges, include_lowest=True)
+        curve = (
+            pd.DataFrame({"bin": bins, "probability": probabilities, "observed": observed})
+            .groupby("bin", observed=False)
+            .agg(mean_probability=("probability", "mean"), observed_rate=("observed", "mean"))
+            .dropna()
+        )
+        if not curve.empty:
+            figure.add_trace(
+                go.Scatter(
+                    x=curve["mean_probability"],
+                    y=curve["observed_rate"],
+                    mode="lines+markers",
+                    name=label.replace("_", " ").title(),
+                )
+            )
+    figure.update_layout(
+        title="Calibración por resultado 1X2",
+        xaxis_title="Probabilidad media predicha",
+        yaxis_title="Frecuencia observada",
+        xaxis={"range": [0, 1]},
+        yaxis={"range": [0, 1]},
+        height=440,
+    )
+    return figure
+
+
+def _odds_display(
+    odds: pd.DataFrame,
+    forecasts: pd.DataFrame,
+) -> pd.DataFrame:
+    if odds.empty:
+        return pd.DataFrame()
+    latest = (
+        odds.sort_values("retrieved_at")
+        .drop_duplicates(
+            ["sport_key", "provider_event_id", "bookmaker", "market", "outcome"],
+            keep="last",
+        )
+        .copy()
+    )
+    forecast_by_source = (
+        forecasts.set_index("source_id").to_dict(orient="index")
+        if not forecasts.empty
+        else {}
+    )
+    model_probabilities: list[float | None] = []
+    for row in latest.itertuples(index=False):
+        source_id = getattr(row, "source_id")
+        outcome_key = normalize_team_key(str(row.outcome))
+        home_key = normalize_team_key(str(row.home_team))
+        away_key = normalize_team_key(str(row.away_team))
+        forecast = (
+            forecast_by_source.get(source_id)
+            if isinstance(source_id, str)
+            else None
+        )
+        if forecast is None:
+            model_probabilities.append(None)
+        elif outcome_key == home_key:
+            model_probabilities.append(float(forecast["home_win_probability"]))
+        elif outcome_key == away_key:
+            model_probabilities.append(float(forecast["away_win_probability"]))
+        elif outcome_key in {"draw", "tie", "empate"}:
+            model_probabilities.append(float(forecast["draw_probability"]))
+        else:
+            model_probabilities.append(None)
+
+    latest["model_probability"] = pd.Series(
+        model_probabilities,
+        index=latest.index,
+        dtype="float64",
+    )
+    latest["model_market_difference"] = (
+        latest["model_probability"] - latest["no_vig_probability"]
+    )
+    latest["kickoff_colombia"] = pd.to_datetime(
+        latest["commence_time"], errors="coerce", utc=True
+    ).dt.tz_convert("America/Bogota")
+    latest["provider_updated_colombia"] = pd.to_datetime(
+        latest["provider_updated_at"], errors="coerce", utc=True
+    ).dt.tz_convert("America/Bogota")
+    latest["retrieved_colombia"] = pd.to_datetime(
+        latest["retrieved_at"], errors="coerce", utc=True
+    ).dt.tz_convert("America/Bogota")
+    latest["match"] = latest["home_team"] + " vs " + latest["away_team"]
+    latest["bookmaker_display"] = latest["bookmaker_title"].fillna(
+        latest["bookmaker"]
+    )
+    return latest.rename(
+        columns={
+            "kickoff_colombia": "Inicio (Colombia)",
+            "bookmaker_display": "Casa",
+            "outcome": "Resultado",
+            "decimal_odds": "Cuota decimal",
+            "no_vig_probability": "Prob. mercado sin margen",
+            "model_probability": "Prob. modelo",
+            "model_market_difference": "Diferencia modelo-mercado",
+            "provider_updated_colombia": "Actualizada por proveedor (Colombia)",
+            "retrieved_colombia": "Capturada (Colombia)",
+        }
+    ).loc[
+        :,
+        [
+            "Inicio (Colombia)",
+            "match",
+            "Casa",
+            "Resultado",
+            "Cuota decimal",
+            "Prob. mercado sin margen",
+            "Prob. modelo",
+            "Diferencia modelo-mercado",
+            "Actualizada por proveedor (Colombia)",
+            "Capturada (Colombia)",
+        ],
+    ].rename(columns={"match": "Partido"})
+
+
+def _render_odds_panel(
+    odds: pd.DataFrame,
+    forecasts: pd.DataFrame,
+) -> None:
+    with st.expander("Cuotas 1X2 y comparación de mercado"):
+        st.caption(
+            "La consulta es manual. Listar ligas no consume créditos; cada consulta "
+            "solicita solo h2h y una región. Las cuotas se guardan como snapshots."
+        )
+        if st.button("Cargar ligas disponibles", key="load_odds_sports"):
+            _load_odds_sports()
+        if st.session_state.get("odds_sports_message"):
+            st.success(st.session_state["odds_sports_message"])
+        if st.session_state.get("odds_sports_error"):
+            st.error(
+                "No se pudieron cargar las ligas: "
+                f"{st.session_state['odds_sports_error']}"
+            )
+        sports = st.session_state.get("odds_sports", [])
+        if sports:
+            sports_by_key = {sport["key"]: sport for sport in sports}
+            selected_sport = st.selectbox(
+                "Liga del proveedor",
+                options=list(sports_by_key),
+                format_func=lambda key: (
+                    f"{sports_by_key[key].get('title', key)} ({key})"
+                ),
+                key="odds_sport_key",
+            )
+            region = st.selectbox(
+                "Región de casas",
+                options=["eu", "uk", "us", "us2", "au"],
+                index=0,
+                key="odds_region",
+            )
+            if st.button(
+                "Consultar cuotas (h2h, una región)",
+                key="refresh_odds_snapshot",
+            ):
+                _refresh_odds(selected_sport, region)
+                st.rerun()
+        else:
+            st.info(
+                "Configura THE_ODDS_API_KEY en el .env local y carga las ligas "
+                "disponibles para comenzar."
+            )
+        if st.session_state.get("odds_refresh_summary"):
+            st.success(st.session_state["odds_refresh_summary"])
+        if st.session_state.get("odds_refresh_error"):
+            st.error(
+                "No se pudieron consultar las cuotas: "
+                f"{st.session_state['odds_refresh_error']}"
+            )
+        if odds.empty:
+            st.info("Todavía no hay snapshots de cuotas guardados.")
+        else:
+            display = _odds_display(odds, forecasts)
+            st.dataframe(
+                display,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "Cuota decimal": st.column_config.NumberColumn(format="%.2f"),
+                    "Prob. mercado sin margen": st.column_config.NumberColumn(
+                        format="%.1%"
+                    ),
+                    "Prob. modelo": st.column_config.NumberColumn(format="%.1%"),
+                    "Diferencia modelo-mercado": st.column_config.NumberColumn(
+                        format="%.1%"
+                    ),
+                },
+            )
+        st.caption(
+            "La probabilidad de mercado elimina el margen del bookmaker. La diferencia "
+            "con el modelo es experimental, puede no existir si no se vinculó el "
+            "evento, y no constituye una recomendación de apuesta."
+        )
+
+
+def _render_news_panel(fixtures: pd.DataFrame) -> None:
+    with st.expander("Bitácora de noticias"):
+        st.caption(
+            "La búsqueda es manual y consulta titulares de cualquiera de los equipos "
+            "del partido. Se guarda la fecha publicada, la fecha de consulta y el "
+            "enlace a la fuente; las noticias no alteran el modelo."
+        )
+        if fixtures.empty:
+            st.info("No hay fixtures filtrados para consultar noticias.")
+            return
+
+        fixture_labels = {
+            row.source_id: (
+                f"{row.home_team} vs {row.away_team} — "
+                f"{row.commence_time.tz_convert('America/Bogota'):%Y-%m-%d %H:%M}"
+            )
+            for row in fixtures.itertuples(index=False)
+        }
+        source_id = st.selectbox(
+            "Partido para la bitácora",
+            options=list(fixture_labels),
+            format_func=lambda key: fixture_labels[key],
+            key="news_fixture_source_id",
+        )
+        if st.button("Buscar noticias del partido", key="refresh_match_news"):
+            _refresh_news(source_id)
+            st.rerun()
+        if st.session_state.get("news_refresh_source_id") == source_id:
+            if st.session_state.get("news_refresh_summary"):
+                st.success(st.session_state["news_refresh_summary"])
+            if st.session_state.get("news_refresh_error"):
+                st.error(
+                    "No se pudieron consultar noticias: "
+                    f"{st.session_state['news_refresh_error']}"
+                )
+        try:
+            articles = read_match_news(source_id)
+        except SQLAlchemyError as exc:
+            st.error(f"No se pudo leer la bitácora de noticias: {exc}")
+            return
+        if articles.empty:
+            st.info(
+                "No hay noticias guardadas para este partido. Configura GNEWS_API_KEY "
+                "en el .env local y usa «Buscar noticias del partido»."
+            )
+            return
+
+        articles["published_colombia"] = pd.to_datetime(
+            articles["published_at"], errors="coerce", utc=True
+        ).dt.tz_convert("America/Bogota")
+        articles["first_seen_colombia"] = pd.to_datetime(
+            articles["first_seen_at"], errors="coerce", utc=True
+        ).dt.tz_convert("America/Bogota")
+        articles["last_seen_colombia"] = pd.to_datetime(
+            articles["last_seen_at"], errors="coerce", utc=True
+        ).dt.tz_convert("America/Bogota")
+        display = articles.rename(
+            columns={
+                "published_colombia": "Publicada (Colombia)",
+                "publisher": "Medio",
+                "title": "Titular",
+                "description": "Descripción breve",
+                "article_url": "Enlace",
+                "first_seen_colombia": "Primera consulta (Colombia)",
+                "last_seen_colombia": "Última consulta (Colombia)",
+            }
+        ).loc[
+            :,
+            [
+                "Publicada (Colombia)",
+                "Medio",
+                "Titular",
+                "Descripción breve",
+                "Enlace",
+                "Primera consulta (Colombia)",
+                "Última consulta (Colombia)",
+            ],
+        ]
+        st.dataframe(
+            display,
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Enlace": st.column_config.LinkColumn(
+                    "Fuente", display_text="Abrir artículo"
+                )
+            },
+        )
+        st.caption(
+            "El plan gratuito de GNews puede tener hasta 12 horas de retraso. "
+            "Solo se conserva un extracto breve y el enlace; verifica la noticia "
+            "en el medio original antes de sacar conclusiones."
+        )
+
+
+def _render_dashboard() -> None:
+    st.title("Sport Value Bet")
+    st.caption(
+        "Predicciones 1X2 experimentales basadas en resultados previos. "
+        "El marcador exacto es un pronóstico Poisson separado. "
+        "No constituyen recomendaciones de apuesta."
+    )
+    if not _initialize_database():
+        st.stop()
+
+    if "fixture_refresh_attempted" not in st.session_state:
+        st.session_state["fixture_refresh_attempted"] = True
+        _refresh_fixtures()
+
+    if st.session_state.get("fixture_refresh_message"):
+        st.success(st.session_state["fixture_refresh_message"])
+    if st.session_state.get("fixture_refresh_error"):
+        st.error(
+            "No se pudieron actualizar los fixtures desde las fuentes: "
+            f"{st.session_state['fixture_refresh_error']}"
+        )
+    if st.session_state.get("fixture_forecast_warning"):
+        st.warning(st.session_state["fixture_forecast_warning"])
+
+    if st.button("Actualizar fixtures ahora"):
+        _refresh_fixtures()
+        if st.session_state.get("fixture_refresh_message"):
+            st.success(st.session_state["fixture_refresh_message"])
+        if st.session_state.get("fixture_refresh_error"):
+            st.error(
+                "No se pudieron actualizar los fixtures desde las fuentes: "
+                f"{st.session_state['fixture_refresh_error']}"
+            )
+
+    try:
+        fixtures = read_fixtures()
+        history = read_historical_matches()
+        forecasts = read_forecasts()
+        outcomes = read_match_outcomes()
+        venues = read_team_venues()
+        odds = read_odds_snapshots()
+    except SQLAlchemyError as exc:
+        st.error(f"No se pudieron leer los datos de PostgreSQL: {exc}")
+        st.stop()
+
+    with st.expander("Estadios y altitud"):
+        st.caption(
+            "Contexto del estadio consultado bajo demanda. La altitud se muestra "
+            "como dato descriptivo; todavía no modifica las predicciones."
+        )
+        retry_unmatched = st.checkbox(
+            "Reintentar equipos sin coincidencia exacta",
+            key="retry_unmatched_venues",
+        )
+        if st.button("Consultar estadios y altitudes"):
+            _refresh_venues(retry_unmatched)
+            st.rerun()
+        if st.session_state.get("venue_refresh_summary"):
+            st.success(st.session_state["venue_refresh_summary"])
+        if st.session_state.get("venue_refresh_error"):
+            st.error(
+                "No se pudieron consultar los estadios: "
+                f"{st.session_state['venue_refresh_error']}"
+            )
+        for team_name in st.session_state.get("venue_refresh_unmatched", []):
+            st.warning(f"No se encontró una sede exacta para {team_name}.")
+        for error in st.session_state.get("venue_refresh_errors", []):
+            st.error(error)
+        st.caption(
+            "Fuentes: TheSportsDB para equipo/estadio y OpenTopoData (SRTM 90 m) "
+            "para elevación. La búsqueda se limita a 20 equipos por solicitud."
+        )
+
+    filtered_fixtures = _filter_fixtures(fixtures)
+    fixtures_view = _upcoming_table(filtered_fixtures, forecasts)
+    if fixtures_view.empty:
+        st.info("No hay partidos futuros para los filtros seleccionados.")
+    else:
+        if not venues.empty:
+            venue_view = venues.loc[
+                venues["status"] == "matched",
+                ["team_key", "stadium_name", "altitude_m"],
+            ].rename(
+                columns={
+                    "stadium_name": "Estadio",
+                    "altitude_m": "Altitud (m)",
+                }
+            )
+            fixtures_view = fixtures_view.merge(
+                venue_view,
+                left_on="home_team_key",
+                right_on="team_key",
+                how="left",
+                validate="many_to_one",
+            ).drop(columns="team_key")
+            fixtures_view["Estadio"] = fixtures_view["Estadio"].fillna("Sin dato")
+        display = fixtures_view.rename(
+            columns={
+                "competition": "Competición",
+                "home_team": "Local",
+                "away_team": "Visitante",
+                "kickoff_colombia": "Inicio (Colombia)",
+                "predicted_result": "Resultado estimado",
+                "predicted_score": "Marcador predicho",
+                "home_win_probability": "Gana local",
+                "draw_probability": "Empate",
+                "away_win_probability": "Gana visitante",
+                "source": "Fuente",
+                "stale_history_warning": "Historial antiguo",
+            }
+        )
+        visible_columns = [
+            "Inicio (Colombia)",
+            "Competición",
+            "Local",
+            "Visitante",
+            "Estadio",
+            "Altitud (m)",
+            "Resultado estimado",
+            "Marcador predicho",
+            "Gana local",
+            "Empate",
+            "Gana visitante",
+            "Historial antiguo",
+            "Fuente",
+        ]
+        visible_columns = [column for column in visible_columns if column in display]
+        st.subheader("Próximos partidos")
+        st.dataframe(
+            display[visible_columns],
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Gana local": st.column_config.NumberColumn(format="%.1%"),
+                "Empate": st.column_config.NumberColumn(format="%.1%"),
+                "Gana visitante": st.column_config.NumberColumn(format="%.1%"),
+            },
+        )
+        st.caption(
+            "Las probabilidades requieren al menos 50 partidos y las tres clases 1X2 "
+            "en el historial disponible. El marcador exacto requiere al menos cinco "
+            "partidos previos del local en casa y del visitante fuera."
+        )
+
+    _render_odds_panel(odds, forecasts)
+    _render_news_panel(filtered_fixtures)
+
+    st.divider()
+    _render_manual_results(filtered_fixtures, forecasts, outcomes)
+
+    st.divider()
+    st.header("Evaluación temporal")
+    if history.empty:
+        st.info(
+            "La base de datos no tiene resultados todavía. Ejecuta "
+            "`uv run python -m src.pipeline ingest-history` para cargar el historial."
+        )
+        return
+    try:
+        coverage, metrics, predictions, skipped = validate_history()
+    except (SQLAlchemyError, ValueError) as exc:
+        st.error(f"No se pudo evaluar el historial: {exc}")
+        return
+
+    st.subheader("Cobertura importada")
+    st.dataframe(coverage, hide_index=True, width="stretch")
+    if not metrics.empty:
+        st.subheader("Métricas de backtesting")
+        st.caption(
+            "Prueba en una temporada posterior (o en el último 20% cronológico si "
+            "solo hay una). Menor log loss/Brier y mayor accuracy/macro-F1 son mejores."
+        )
+        st.dataframe(
+            metrics.sort_values(["competition_key", "model"]),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "log_loss": st.column_config.NumberColumn(format="%.3f"),
+                "brier_score": st.column_config.NumberColumn(format="%.3f"),
+                "accuracy": st.column_config.NumberColumn(format="%.1%"),
+                "macro_f1": st.column_config.NumberColumn(format="%.3f"),
+            },
+        )
+        left, right = st.columns(2)
+        with left:
+            figure = px.bar(
+                metrics,
+                x="competition",
+                y="log_loss",
+                color="model",
+                barmode="group",
+                title="Log loss: modelo vs. baseline",
+            )
+            st.plotly_chart(figure, width="stretch")
+        with right:
+            st.plotly_chart(_calibration_chart(predictions), width="stretch")
+
+        model_predictions = predictions.copy()
+        predicted_classes = model_predictions[
+            [f"{label}_probability" for label in RESULT_LABELS]
+        ].to_numpy().argmax(axis=1)
+        matrix = confusion_matrix(
+            model_predictions["target"].astype(int),
+            predicted_classes,
+            labels=[0, 1, 2],
+        )
+        confusion_figure = px.imshow(
+            matrix,
+            text_auto=True,
+            x=["Local", "Empate", "Visitante"],
+            y=["Local", "Empate", "Visitante"],
+            labels={"x": "Predicción", "y": "Resultado real", "color": "Partidos"},
+            title="Matriz de confusión del modelo",
+        )
+        st.plotly_chart(confusion_figure, width="stretch")
+    else:
+        st.warning("No hay competiciones con suficientes datos para calcular métricas.")
+    for competition, reason in skipped.items():
+        st.warning(f"Backtest omitido para {competition}: {reason}")
+
+
+_render_dashboard()

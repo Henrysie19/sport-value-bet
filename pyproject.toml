@@ -1,0 +1,20 @@
+[project]
+name = "sport-value-bet"
+version = "0.1.0"
+description = "Ingesta y predicción probabilística de partidos de fútbol"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pandas>=2.2,<4.0",
+    "plotly>=5.24,<7.0",
+    "psycopg[binary]>=3.2,<4.0",
+    "python-dotenv>=1.0,<2.0",
+    "requests>=2.31,<3.0",
+    "scikit-learn>=1.5,<2.0",
+    "soccerdata>=1.8,<2.0",
+    "sqlalchemy>=2.0,<3.0",
+    "streamlit>=1.52,<2.0",
+]
+
+[tool.uv]
+package = false

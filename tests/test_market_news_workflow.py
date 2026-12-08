@@ -1,0 +1,140 @@
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+import pandas as pd
+
+from src.extract import ApiUsage
+from src.workflow import _link_odds_to_fixtures, refresh_match_news, refresh_odds
+
+
+class MarketNewsWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.kickoff = pd.Timestamp("2026-12-10T20:00:00Z")
+        self.fixtures = pd.DataFrame(
+            [
+                {
+                    "source_id": "fixture:1",
+                    "commence_time": self.kickoff,
+                    "home_team": "Independiente Medellín",
+                    "away_team": "Atlético Nacional",
+                }
+            ]
+        )
+        self.events = [
+            {
+                "id": "odds-event-1",
+                "sport_key": "soccer_colombia_primera_a",
+                "commence_time": self.kickoff.isoformat(),
+                "home_team": "Independiente Medellin",
+                "away_team": "Atletico Nacional",
+                "bookmakers": [
+                    {
+                        "key": "book-a",
+                        "title": "Bookmaker A",
+                        "last_update": "2026-12-06T15:00:00Z",
+                        "markets": [
+                            {
+                                "key": "h2h",
+                                "outcomes": [
+                                    {"name": "Independiente Medellin", "price": 2.2},
+                                    {"name": "Draw", "price": 3.0},
+                                    {"name": "Atletico Nacional", "price": 3.4},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+
+    def test_links_odds_only_on_exact_teams_and_close_kickoff(self):
+        odds = pd.DataFrame(
+            [
+                {
+                    "sport_key": "soccer_colombia_primera_a",
+                    "event_id": "odds-event-1",
+                    "commence_time": self.kickoff,
+                    "home_team": "Independiente Medellin",
+                    "away_team": "Atletico Nacional",
+                }
+            ]
+        )
+
+        linked = _link_odds_to_fixtures(odds, self.fixtures)
+
+        self.assertEqual(linked.iloc[0]["source_id"], "fixture:1")
+
+        odds.loc[0, "away_team"] = "Millonarios"
+        self.assertTrue(_link_odds_to_fixtures(odds, self.fixtures)["source_id"].isna().all())
+
+    @patch("src.workflow.insert_odds_snapshots", return_value=3)
+    @patch("src.workflow.read_fixtures")
+    @patch("src.workflow.fetch_odds")
+    @patch("src.workflow.create_schema")
+    def test_refreshes_normalized_odds_and_records_credit_usage(
+        self,
+        create_schema,
+        fetch_odds,
+        read_fixtures,
+        insert_odds,
+    ):
+        usage = ApiUsage(requests_remaining=499, requests_used=1, requests_last=1)
+        fetch_odds.return_value = (self.events, usage)
+        read_fixtures.return_value = self.fixtures
+
+        odds, saved, returned_usage, matched = refresh_odds(
+            "soccer_colombia_primera_a",
+            region="eu",
+        )
+
+        self.assertEqual(saved, 3)
+        self.assertEqual(returned_usage, usage)
+        self.assertEqual(matched, 1)
+        self.assertTrue((odds["source_id"] == "fixture:1").all())
+        self.assertEqual(odds.iloc[0]["bookmaker_title"], "Bookmaker A")
+        self.assertIsNotNone(odds.iloc[0]["retrieved_at"].tzinfo)
+        fetch_odds.assert_called_once_with(
+            sport_key="soccer_colombia_primera_a",
+            regions="eu",
+            markets="h2h",
+            odds_format="decimal",
+        )
+        insert_odds.assert_called_once()
+        create_schema.assert_called_once()
+
+    @patch("src.workflow.upsert_match_news", return_value=1)
+    @patch("src.workflow.fetch_match_news")
+    @patch("src.workflow.read_fixtures")
+    @patch("src.workflow.create_schema")
+    def test_refreshes_news_log_for_a_known_fixture(
+        self,
+        create_schema,
+        read_fixtures,
+        fetch_news,
+        upsert_news,
+    ):
+        article = {
+            "article_url": "https://news.example/article",
+            "title": "Previa del clásico",
+            "description": "Información de los equipos.",
+            "publisher": "Medio deportivo",
+            "published_at": datetime(2026, 12, 6, 15, tzinfo=timezone.utc),
+        }
+        read_fixtures.return_value = self.fixtures
+        fetch_news.return_value = ([article], '"Independiente Medellín" OR "Atlético Nacional"')
+
+        articles, saved, query = refresh_match_news("fixture:1")
+
+        self.assertEqual(saved, 1)
+        self.assertEqual(len(articles), 1)
+        self.assertEqual(query, '"Independiente Medellín" OR "Atlético Nacional"')
+        stored = upsert_news.call_args.args[0].iloc[0]
+        self.assertEqual(stored["source_id"], "fixture:1")
+        self.assertEqual(len(stored["article_key"]), 64)
+        self.assertIsNotNone(stored["first_seen_at"].tzinfo)
+        create_schema.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
