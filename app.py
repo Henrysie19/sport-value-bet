@@ -25,7 +25,13 @@ from src.database import (
 )
 from src.modeling import RESULT_LABELS, predict_upcoming
 from src.sources import DataSourceError
-from src.simulator import MAX_SELECTIONS, BetSelection, simulate_betting_modes
+from src.simulator import (
+    MAX_SELECTIONS,
+    BetSelection,
+    LadderSimulation,
+    simulate_betting_modes,
+    simulate_ladder,
+)
 from src.transform import summarize_odds_value
 from src.workflow import (
     link_odds_snapshots_to_fixtures,
@@ -669,13 +675,67 @@ def _format_cop(amount: float) -> str:
     return f"${amount:,.0f} COP".replace(",", ".")
 
 
+def _render_ladder_results(simulation: LadderSimulation) -> None:
+    if simulation.safe_cap_applied:
+        st.warning(
+            "La cuota base es baja: el monto calculado para el Escudo supera el "
+            "75% del presupuesto, así que se limitó a ese porcentaje."
+        )
+
+    levels = [
+        ("🛡️ Segura (Escudo)", simulation.safe_ticket),
+        ("⚙️ Mediana (Motor)", simulation.medium_ticket),
+        ("🚀 Emergente (Cohete)", simulation.emerging_ticket),
+    ]
+    columns = st.columns(3)
+    for column, (title, ticket) in zip(columns, levels):
+        with column:
+            with st.container(border=True):
+                st.subheader(title)
+                if ticket.selections:
+                    st.caption(
+                        "Partidos: "
+                        + "; ".join(selection.label for selection in ticket.selections)
+                    )
+                    st.metric("Probabilidad del ticket", f"{ticket.probability:.2%}")
+                    st.metric("Cuota total", f"{ticket.combined_odds:.2f}")
+                else:
+                    st.info("No aplica con esta cantidad de partidos.")
+                    st.metric("Probabilidad del ticket", "—")
+                    st.metric("Cuota total", "—")
+                st.metric("Monto exacto a apostar", _format_cop(ticket.stake))
+                st.metric(
+                    "Pago potencial si acierta",
+                    _format_cop(ticket.potential_payout),
+                )
+
+    st.subheader("Escenarios de Retorno")
+    scenarios = pd.DataFrame(
+        [
+            {
+                "Escenario": scenario.label,
+                "Probabilidad": f"{scenario.probability:.2%}",
+                "Pago total (COP)": _format_cop(scenario.total_payout),
+                "Ganancia/pérdida neta (COP)": _format_cop(scenario.net_result),
+            }
+            for scenario in simulation.scenarios
+        ]
+    )
+    st.dataframe(scenarios, hide_index=True, width="stretch")
+    st.caption(
+        "Los importes incluyen el retorno de las apuestas ganadoras. La escalera "
+        "presupone independencia entre partidos; no es una recomendación ni garantiza "
+        "recuperar el presupuesto."
+    )
+
+
 def _render_betting_simulator(
     fixtures: pd.DataFrame,
     forecasts: pd.DataFrame,
     odds: pd.DataFrame,
 ) -> None:
     st.divider()
-    st.header("Simulador de Apuestas (Sencillas vs. Parlay)")
+    st.header("Simulador de Apuestas")
     st.caption(
         "Simulación matemática educativa basada en probabilidades experimentales. "
         "No envía apuestas ni garantiza resultados."
@@ -732,9 +792,6 @@ def _render_betting_simulator(
         max_selections=MAX_SELECTIONS,
         key="bet_simulator_fixtures",
     )
-    if not selected_ids:
-        st.info("Selecciona al menos un partido para configurar la simulación.")
-        return
 
     latest_odds = _latest_odds_snapshots(odds, fixtures)
     fixture_by_id = eligible.set_index("source_id")
@@ -802,92 +859,119 @@ def _render_betting_simulator(
                     BetSelection(
                         probability=model_probability,
                         decimal_odds=float(price),
+                        label=(
+                            f"{fixture['home_team']} vs {fixture['away_team']} "
+                            f"({result_labels[result]})"
+                        ),
                     )
                 )
 
-    if missing_prices:
-        st.warning(
-            "Ingresa una cuota decimal para cada selección sin cuota observada "
-            "antes de calcular."
-        )
-        return
-
-    try:
-        simulation = simulate_betting_modes(selected_bets, float(budget))
-    except ValueError as exc:
-        st.error(f"No se pudo completar la simulación: {exc}")
-        return
-
-    parlay_column, singles_column = st.columns(2)
-    with parlay_column:
-        st.subheader("Jugar en Parlay")
-        metrics = st.columns(2)
-        metrics[0].metric(
-            "Probabilidad de acertar todo",
-            f"{simulation.parlay.win_probability:.2%}",
-        )
-        metrics[1].metric(
-            "Cuota combinada",
-            f"{simulation.parlay.combined_odds:.2f}",
-        )
-        metrics = st.columns(2)
-        metrics[0].metric(
-            "Pago si acierta",
-            _format_cop(simulation.parlay.payout_if_won),
-        )
-        metrics[1].metric(
-            "Ganancia neta si acierta",
-            _format_cop(simulation.parlay.net_profit_if_won),
-        )
-        st.metric(
-            "Valor esperado (EV)",
-            f"{simulation.parlay.expected_value_ratio:+.2%}",
-        )
-
-    with singles_column:
-        st.subheader("Jugar en Sencillas")
-        metrics = st.columns(2)
-        metrics[0].metric(
-            "Probabilidad de salir con ganancia",
-            f"{simulation.singles.probability_net_profit:.2%}",
-        )
-        metrics[1].metric(
-            "Probabilidad de perder todo",
-            f"{simulation.singles.probability_lose_all:.2%}",
-        )
-        metrics = st.columns(2)
-        metrics[0].metric(
-            "Monto por apuesta",
-            _format_cop(simulation.singles.stake_per_bet),
-        )
-        metrics[1].metric(
-            "Cuota promedio",
-            f"{simulation.singles.average_odds:.2f}",
-        )
-        metrics = st.columns(2)
-        metrics[0].metric(
-            "Pago máximo posible",
-            _format_cop(simulation.singles.max_payout),
-        )
-        metrics[1].metric(
-            "Pago promedio esperado",
-            _format_cop(simulation.singles.expected_payout),
-        )
-        metrics = st.columns(2)
-        metrics[0].metric(
-            "Ganancia neta esperada",
-            _format_cop(simulation.singles.expected_net_profit),
-        )
-        metrics[1].metric(
-            "Valor esperado (EV)",
-            f"{simulation.singles.expected_value_ratio:+.2%}",
-        )
-
-    st.caption(
-        "Los escenarios exactos suponen independencia entre partidos; las "
-        "correlaciones entre resultados no están modeladas. EV se expresa como "
-        "retorno esperado relativo al monto invertido."
+    single_tab, ladder_tab = st.tabs(
+        ["Sencillas vs. Parlay", "Estrategia Escalera (Portafolio)"]
     )
+    if not selected_ids:
+        with single_tab:
+            st.info("Selecciona al menos un partido para configurar la simulación.")
+        with ladder_tab:
+            st.info("Selecciona al menos un partido para configurar la escalera.")
+        return
+
+    if missing_prices:
+        with single_tab:
+            st.warning(
+                "Ingresa una cuota decimal para cada selección sin cuota observada "
+                "antes de calcular."
+            )
+        with ladder_tab:
+            st.warning(
+                "Ingresa una cuota decimal para cada selección sin cuota observada "
+                "antes de calcular."
+            )
+        return
+
+    with single_tab:
+        try:
+            simulation = simulate_betting_modes(selected_bets, float(budget))
+        except ValueError as exc:
+            st.error(f"No se pudo completar la simulación: {exc}")
+        else:
+            parlay_column, singles_column = st.columns(2)
+            with parlay_column:
+                st.subheader("Jugar en Parlay")
+                metrics = st.columns(2)
+                metrics[0].metric(
+                    "Probabilidad de acertar todo",
+                    f"{simulation.parlay.win_probability:.2%}",
+                )
+                metrics[1].metric(
+                    "Cuota combinada",
+                    f"{simulation.parlay.combined_odds:.2f}",
+                )
+                metrics = st.columns(2)
+                metrics[0].metric(
+                    "Pago si acierta",
+                    _format_cop(simulation.parlay.payout_if_won),
+                )
+                metrics[1].metric(
+                    "Ganancia neta si acierta",
+                    _format_cop(simulation.parlay.net_profit_if_won),
+                )
+                st.metric(
+                    "Valor esperado (EV)",
+                    f"{simulation.parlay.expected_value_ratio:+.2%}",
+                )
+
+            with singles_column:
+                st.subheader("Jugar en Sencillas")
+                metrics = st.columns(2)
+                metrics[0].metric(
+                    "Probabilidad de salir con ganancia",
+                    f"{simulation.singles.probability_net_profit:.2%}",
+                )
+                metrics[1].metric(
+                    "Probabilidad de perder todo",
+                    f"{simulation.singles.probability_lose_all:.2%}",
+                )
+                metrics = st.columns(2)
+                metrics[0].metric(
+                    "Monto por apuesta",
+                    _format_cop(simulation.singles.stake_per_bet),
+                )
+                metrics[1].metric(
+                    "Cuota promedio",
+                    f"{simulation.singles.average_odds:.2f}",
+                )
+                metrics = st.columns(2)
+                metrics[0].metric(
+                    "Pago máximo posible",
+                    _format_cop(simulation.singles.max_payout),
+                )
+                metrics[1].metric(
+                    "Pago promedio esperado",
+                    _format_cop(simulation.singles.expected_payout),
+                )
+                metrics = st.columns(2)
+                metrics[0].metric(
+                    "Ganancia neta esperada",
+                    _format_cop(simulation.singles.expected_net_profit),
+                )
+                metrics[1].metric(
+                    "Valor esperado (EV)",
+                    f"{simulation.singles.expected_value_ratio:+.2%}",
+                )
+            st.caption(
+                "Los escenarios exactos suponen independencia entre partidos; las "
+                "correlaciones entre resultados no están modeladas. EV se expresa "
+                "como retorno esperado relativo al monto invertido."
+            )
+
+    with ladder_tab:
+        try:
+            ladder = simulate_ladder(selected_bets, float(budget))
+        except ValueError as exc:
+            st.error(f"No se pudo completar la estrategia escalera: {exc}")
+        else:
+            _render_ladder_results(ladder)
 
 
 def _render_odds_panel(

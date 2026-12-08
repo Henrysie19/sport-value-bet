@@ -3,11 +3,160 @@ import unittest
 from src.simulator import (
     MAX_SELECTIONS,
     BetSelection,
+    simulate_ladder,
     simulate_betting_modes,
 )
 
 
 class BettingSimulatorTests(unittest.TestCase):
+    def test_ladder_with_one_selection_allocates_full_budget_to_safe_ticket(self):
+        result = simulate_ladder(
+            [BetSelection(probability=0.8, decimal_odds=2.0, label="Partido 1")],
+            budget=1_000,
+        )
+
+        self.assertAlmostEqual(result.safe_ticket.stake, 1_000)
+        self.assertEqual(result.medium_ticket.stake, 0)
+        self.assertEqual(result.emerging_ticket.stake, 0)
+        self.assertAlmostEqual(
+            sum(
+                ticket.stake
+                for ticket in (
+                    result.safe_ticket,
+                    result.medium_ticket,
+                    result.emerging_ticket,
+                )
+            ),
+            result.budget,
+        )
+        self.assertEqual(len(result.scenarios), 2)
+        self.assertAlmostEqual(sum(item.probability for item in result.scenarios), 1)
+
+    def test_ladder_with_two_selections_puts_remainder_in_medium_ticket(self):
+        result = simulate_ladder(
+            [
+                BetSelection(probability=0.9, decimal_odds=2.0, label="Partido 1"),
+                BetSelection(probability=0.6, decimal_odds=3.0, label="Partido 2"),
+            ],
+            budget=10_000,
+        )
+
+        self.assertAlmostEqual(result.safe_ticket.stake, 5_000)
+        self.assertAlmostEqual(result.medium_ticket.stake, 5_000)
+        self.assertEqual(result.emerging_ticket.stake, 0)
+        self.assertAlmostEqual(
+            sum(
+                ticket.stake
+                for ticket in (
+                    result.safe_ticket,
+                    result.medium_ticket,
+                    result.emerging_ticket,
+                )
+            ),
+            result.budget,
+        )
+        self.assertAlmostEqual(result.medium_ticket.probability, 0.54)
+        self.assertEqual(len(result.scenarios), 3)
+        self.assertAlmostEqual(sum(item.probability for item in result.scenarios), 1)
+
+    def test_ladder_with_three_selections_rounds_medium_and_assigns_residual(self):
+        result = simulate_ladder(
+            [
+                BetSelection(probability=0.8, decimal_odds=2.5, label="Partido 1"),
+                BetSelection(probability=0.6, decimal_odds=2.0, label="Partido 2"),
+                BetSelection(probability=0.4, decimal_odds=4.0, label="Partido 3"),
+            ],
+            budget=10_000,
+        )
+
+        self.assertAlmostEqual(result.safe_ticket.stake, 4_000)
+        self.assertAlmostEqual(result.medium_ticket.stake, 3_900)
+        self.assertAlmostEqual(result.emerging_ticket.stake, 2_100)
+        self.assertEqual(result.medium_ticket.stake % 100, 0)
+        self.assertAlmostEqual(
+            sum(
+                ticket.stake
+                for ticket in (
+                    result.safe_ticket,
+                    result.medium_ticket,
+                    result.emerging_ticket,
+                )
+            ),
+            result.budget,
+        )
+        self.assertAlmostEqual(result.emerging_ticket.probability, 0.192)
+        self.assertEqual(len(result.scenarios), 4)
+        self.assertAlmostEqual(sum(item.probability for item in result.scenarios), 1)
+
+    def test_ladder_with_four_selections_sorts_by_probability_and_uses_all(self):
+        result = simulate_ladder(
+            [
+                BetSelection(probability=0.4, decimal_odds=5.0, label="Partido 4"),
+                BetSelection(probability=0.9, decimal_odds=2.0, label="Partido 1"),
+                BetSelection(probability=0.6, decimal_odds=2.0, label="Partido 3"),
+                BetSelection(probability=0.8, decimal_odds=3.0, label="Partido 2"),
+            ],
+            budget=10_100,
+        )
+
+        self.assertEqual(
+            [selection.probability for selection in result.ordered_selections],
+            [0.9, 0.8, 0.6, 0.4],
+        )
+        self.assertAlmostEqual(result.safe_ticket.stake, 5_050)
+        self.assertAlmostEqual(result.medium_ticket.stake, 3_300)
+        self.assertAlmostEqual(result.emerging_ticket.stake, 1_750)
+        self.assertAlmostEqual(
+            sum(
+                ticket.stake
+                for ticket in (
+                    result.safe_ticket,
+                    result.medium_ticket,
+                    result.emerging_ticket,
+                )
+            ),
+            result.budget,
+        )
+        self.assertEqual(len(result.emerging_ticket.selections), 4)
+
+    def test_ladder_caps_safe_stake_for_low_base_odds(self):
+        result = simulate_ladder(
+            [
+                BetSelection(probability=0.9, decimal_odds=1.2, label="Partido 1"),
+                BetSelection(probability=0.7, decimal_odds=2.0, label="Partido 2"),
+            ],
+            budget=10_000,
+        )
+
+        self.assertTrue(result.safe_cap_applied)
+        self.assertAlmostEqual(result.safe_ticket.stake, 7_500)
+        self.assertAlmostEqual(result.medium_ticket.stake, 2_500)
+        self.assertAlmostEqual(
+            result.safe_ticket.stake + result.medium_ticket.stake,
+            result.budget,
+        )
+
+    def test_ladder_allows_zero_budget(self):
+        result = simulate_ladder(
+            [
+                BetSelection(probability=0.8, decimal_odds=2.0),
+                BetSelection(probability=0.6, decimal_odds=3.0),
+            ],
+            budget=0,
+        )
+
+        self.assertEqual(result.safe_ticket.stake, 0)
+        self.assertEqual(result.medium_ticket.stake, 0)
+        self.assertEqual(result.emerging_ticket.stake, 0)
+        self.assertEqual(
+            sum(scenario.total_payout for scenario in result.scenarios),
+            0,
+        )
+
+    def test_ladder_rejects_empty_selection_list(self):
+        with self.assertRaisesRegex(ValueError, "Selecciona al menos un partido"):
+            simulate_ladder([], budget=10_000)
+
     def test_calculates_parlay_for_two_selections(self):
         result = simulate_betting_modes(
             [
