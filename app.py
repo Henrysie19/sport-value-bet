@@ -26,6 +26,7 @@ from src.database import (
 from src.modeling import RESULT_LABELS, predict_upcoming
 from src.sources import DataSourceError, normalize_team_key
 from src.workflow import (
+    link_odds_snapshots_to_fixtures,
     list_soccer_sports,
     refresh_fixtures,
     refresh_match_news,
@@ -513,6 +514,7 @@ def _calibration_chart(predictions: pd.DataFrame) -> go.Figure:
 def _odds_display(
     odds: pd.DataFrame,
     forecasts: pd.DataFrame,
+    fixtures: pd.DataFrame,
 ) -> pd.DataFrame:
     if odds.empty:
         return pd.DataFrame()
@@ -524,6 +526,7 @@ def _odds_display(
         )
         .copy()
     )
+    latest = link_odds_snapshots_to_fixtures(latest, fixtures)
     forecast_by_source = (
         forecasts.set_index("source_id").to_dict(orient="index")
         if not forecasts.empty
@@ -604,6 +607,7 @@ def _odds_display(
 def _render_odds_panel(
     odds: pd.DataFrame,
     forecasts: pd.DataFrame,
+    fixtures: pd.DataFrame,
 ) -> None:
     with st.expander("Cuotas 1X2 y comparación de mercado"):
         st.caption(
@@ -657,7 +661,7 @@ def _render_odds_panel(
         if odds.empty:
             st.info("Todavía no hay snapshots de cuotas guardados.")
         else:
-            display = _odds_display(odds, forecasts)
+            display = _odds_display(odds, forecasts, fixtures)
             st.dataframe(
                 display,
                 hide_index=True,
@@ -919,7 +923,7 @@ def _render_dashboard() -> None:
             "partidos previos del local en casa y del visitante fuera."
         )
 
-    _render_odds_panel(odds, forecasts)
+    _render_odds_panel(odds, forecasts, fixtures)
     _render_news_panel(filtered_fixtures)
 
     st.divider()

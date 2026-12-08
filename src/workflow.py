@@ -58,7 +58,12 @@ def list_soccer_sports() -> list[dict[str, object]]:
     ]
 
 
-def _link_odds_to_fixtures(
+def _odds_team_key(name: str) -> str:
+    key = normalize_team_key(name)
+    return key.removeprefix("fc ")
+
+
+def link_odds_to_fixtures(
     odds: pd.DataFrame,
     fixtures: pd.DataFrame,
 ) -> pd.DataFrame:
@@ -73,12 +78,12 @@ def _link_odds_to_fixtures(
     fixture_rows["commence_time"] = pd.to_datetime(
         fixture_rows["commence_time"], errors="coerce", utc=True
     )
-    fixture_rows["home_key"] = fixture_rows["home_team"].map(normalize_team_key)
-    fixture_rows["away_key"] = fixture_rows["away_team"].map(normalize_team_key)
+    fixture_rows["home_key"] = fixture_rows["home_team"].map(_odds_team_key)
+    fixture_rows["away_key"] = fixture_rows["away_team"].map(_odds_team_key)
 
     for event in linked.drop_duplicates(["sport_key", "event_id"]).itertuples(index=False):
-        home_key = normalize_team_key(event.home_team)
-        away_key = normalize_team_key(event.away_team)
+        home_key = _odds_team_key(event.home_team)
+        away_key = _odds_team_key(event.away_team)
         commence_time = pd.to_datetime(event.commence_time, errors="coerce", utc=True)
         if not home_key or not away_key or pd.isna(commence_time):
             continue
@@ -108,6 +113,37 @@ def _link_odds_to_fixtures(
     return linked
 
 
+def link_odds_snapshots_to_fixtures(
+    odds: pd.DataFrame,
+    fixtures: pd.DataFrame,
+) -> pd.DataFrame:
+    linked = odds.copy()
+    if linked.empty or fixtures.empty:
+        return linked
+
+    unmatched = linked["source_id"].isna()
+    if not unmatched.any():
+        return linked
+
+    candidates = (
+        linked.loc[
+            unmatched,
+            [
+                "sport_key",
+                "provider_event_id",
+                "commence_time",
+                "home_team",
+                "away_team",
+            ],
+        ]
+        .rename(columns={"provider_event_id": "event_id"})
+        .reset_index(drop=True)
+    )
+    matched = link_odds_to_fixtures(candidates, fixtures)
+    linked.loc[unmatched, "source_id"] = matched["source_id"].to_numpy()
+    return linked
+
+
 def refresh_odds(
     sport_key: str,
     *,
@@ -125,7 +161,7 @@ def refresh_odds(
     odds = normalize_odds(events)
     if odds.empty:
         return odds, 0, usage, 0
-    odds = _link_odds_to_fixtures(odds, read_fixtures())
+    odds = link_odds_to_fixtures(odds, read_fixtures())
     odds["retrieved_at"] = datetime.now(timezone.utc)
     saved = insert_odds_snapshots(odds)
     matched_events = int(

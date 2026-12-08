@@ -5,7 +5,12 @@ from unittest.mock import patch
 import pandas as pd
 
 from src.extract import ApiUsage
-from src.workflow import _link_odds_to_fixtures, refresh_match_news, refresh_odds
+from src.workflow import (
+    link_odds_snapshots_to_fixtures,
+    link_odds_to_fixtures,
+    refresh_match_news,
+    refresh_odds,
+)
 
 
 class MarketNewsWorkflowTests(unittest.TestCase):
@@ -61,12 +66,58 @@ class MarketNewsWorkflowTests(unittest.TestCase):
             ]
         )
 
-        linked = _link_odds_to_fixtures(odds, self.fixtures)
+        linked = link_odds_to_fixtures(odds, self.fixtures)
 
         self.assertEqual(linked.iloc[0]["source_id"], "fixture:1")
 
         odds.loc[0, "away_team"] = "Millonarios"
-        self.assertTrue(_link_odds_to_fixtures(odds, self.fixtures)["source_id"].isna().all())
+        self.assertTrue(link_odds_to_fixtures(odds, self.fixtures)["source_id"].isna().all())
+
+    def test_links_prefixed_team_names_and_existing_unmatched_snapshots(self):
+        fixtures = pd.DataFrame(
+            [
+                {
+                    "source_id": "openligadb:87480",
+                    "commence_time": "2026-12-08T20:00:00Z",
+                    "home_team": "FC Barcelona",
+                    "away_team": "Manchester City",
+                },
+                {
+                    "source_id": "openligadb:87489",
+                    "commence_time": "2026-12-09T20:00:00Z",
+                    "home_team": "FC Arsenal",
+                    "away_team": "Real Madrid",
+                },
+            ]
+        )
+        snapshots = pd.DataFrame(
+            [
+                {
+                    "source_id": None,
+                    "sport_key": "soccer_uefa_champs_league",
+                    "provider_event_id": "odds-barcelona",
+                    "commence_time": "2026-12-08T20:00:00Z",
+                    "home_team": "Barcelona",
+                    "away_team": "Manchester City",
+                },
+                {
+                    "source_id": None,
+                    "sport_key": "soccer_uefa_champs_league",
+                    "provider_event_id": "odds-arsenal",
+                    "commence_time": "2026-12-09T20:00:00Z",
+                    "home_team": "Arsenal",
+                    "away_team": "Real Madrid",
+                },
+            ]
+        )
+
+        linked = link_odds_snapshots_to_fixtures(snapshots, fixtures)
+
+        self.assertEqual(
+            linked["source_id"].tolist(),
+            ["openligadb:87480", "openligadb:87489"],
+        )
+        self.assertTrue(snapshots["source_id"].isna().all())
 
     @patch("src.workflow.insert_odds_snapshots", return_value=3)
     @patch("src.workflow.read_fixtures")
