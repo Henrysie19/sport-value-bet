@@ -30,6 +30,51 @@ Para resultados de OpenLigaDB se toma el marcador `After90Minutes`. Los partidos
 5. **Fixtures y dashboard:** consulta partidos futuros, guarda una única instantánea de cada pronóstico antes del inicio y muestra resultados en Streamlit. El modelo 1X2 se ajusta en memoria; las predicciones y su fecha de corte quedan guardadas para poder compararlas con marcadores reales sin fuga de información.
 6. **Marcador exacto:** estima por separado el marcador modal con una distribución Poisson y el historial de goles previo. Se omite si el local no tiene cinco partidos previos en casa o el visitante cinco fuera; no es una salida del clasificador 1X2.
 
+### Diagrama del flujo
+
+```mermaid
+flowchart TD
+    A[Iniciar el pipeline o abrir Streamlit] --> B{Flujo solicitado}
+
+    B -->|Cargar historial| C[OpenFootball y OpenLigaDB]
+    C --> D[Descargar y guardar snapshots]
+    D --> E[Parsear, normalizar y validar partidos]
+    E --> F[PostgreSQL: UPSERT de resultados históricos]
+
+    B -->|Actualizar fixtures| G[Consultar OpenLigaDB y TheSportsDB]
+    G --> H[Validar y normalizar próximos partidos]
+    H --> I[PostgreSQL: UPSERT de fixtures]
+
+    F --> J[Historial disponible]
+    I --> K[Fixtures disponibles]
+    J --> L[Construir features previas al partido]
+    K --> L
+    L --> M{¿Al menos 50 partidos y las 3 clases 1X2?}
+    M -->|No| N[No generar predicción para esa competición]
+    M -->|Sí| O[Ajustar regresión logística 1X2 en memoria]
+    O --> P[Calcular probabilidades local, empate y visitante]
+    J --> Q[Estimar marcador modal Poisson por separado]
+    K --> Q
+    Q --> R{¿Hay 5 partidos previos como local y 5 como visitante?}
+    R -->|Sí| S[Agregar marcador exacto estimado]
+    R -->|No| T[Omitir marcador exacto]
+    P --> U[Guardar pronóstico una sola vez antes del inicio]
+    S --> U
+    T --> U
+    U --> V[Mostrar partidos, predicciones y métricas en Streamlit]
+    V --> W[Después del partido: registrar marcador real]
+    W --> X[Comparar resultado real con pronóstico guardado]
+
+    B -->|Evaluar historial| Y[Backtest cronológico]
+    J --> Y
+    Y --> Z[Comparar regresión logística y baseline]
+    Z --> V
+
+    B -->|Consultar contexto opcional| AA[Cuotas, noticias o perfiles de estadio]
+    AA --> AB[Guardar snapshots o perfiles y mostrarlos en dashboard]
+    AB -. No modifican el entrenamiento ni las predicciones .-> V
+```
+
 Se exigen al menos 50 partidos de entrenamiento y las tres clases 1X2 para evaluar o predecir una competición. Es un umbral mínimo, no el tamaño máximo del entrenamiento. El dashboard advierte si el historial disponible tiene más de 365 días.
 
 Los perfiles de estadio se consultan de forma explícita, en lotes de hasta 20 equipos. Solo se acepta una coincidencia exacta del nombre normalizado para evitar asignar sedes ambiguas. La elevación se conserva como contexto descriptivo y **no es una variable del modelo**: antes de probarla como feature habrá que medir su cobertura y compararla en un backtest temporal.
