@@ -24,11 +24,13 @@ from src.database import (
     insert_forecasts_once,
 )
 from src.modeling import RESULT_LABELS, predict_upcoming
-from src.sources import DataSourceError, normalize_team_key
+from src.sources import DataSourceError
+from src.simulator import MAX_SELECTIONS, BetSelection, simulate_betting_modes
 from src.transform import summarize_odds_value
 from src.workflow import (
     link_odds_snapshots_to_fixtures,
     list_soccer_sports,
+    normalize_odds_team_key,
     refresh_fixtures,
     refresh_match_news,
     refresh_odds,
@@ -544,9 +546,9 @@ def _add_model_probabilities(
     model_probabilities: list[float | None] = []
     for row in latest.itertuples(index=False):
         source_id = getattr(row, "source_id")
-        outcome_key = normalize_team_key(str(row.outcome))
-        home_key = normalize_team_key(str(row.home_team))
-        away_key = normalize_team_key(str(row.away_team))
+        outcome_key = normalize_odds_team_key(str(row.outcome))
+        home_key = normalize_odds_team_key(str(row.home_team))
+        away_key = normalize_odds_team_key(str(row.away_team))
         forecast = (
             forecast_by_source.get(source_id)
             if isinstance(source_id, str)
@@ -618,6 +620,274 @@ def _odds_display(latest: pd.DataFrame) -> pd.DataFrame:
             "Capturada (Colombia)",
         ],
     ].rename(columns={"match": "Partido"})
+
+
+def _best_simulator_quote(
+    odds: pd.DataFrame,
+    source_id: str,
+    result: str,
+    home_team: str,
+    away_team: str,
+) -> tuple[float | None, str | None]:
+    if odds.empty:
+        return None, None
+    available = odds.loc[
+        (odds["source_id"] == source_id) & (odds["market"] == "h2h")
+    ]
+    if result == "1":
+        matches = available.loc[
+            available["outcome"].map(
+                lambda value: normalize_odds_team_key(str(value))
+            )
+            == normalize_odds_team_key(home_team)
+        ]
+    elif result == "2":
+        matches = available.loc[
+            available["outcome"].map(
+                lambda value: normalize_odds_team_key(str(value))
+            )
+            == normalize_odds_team_key(away_team)
+        ]
+    else:
+        matches = available.loc[
+            available["outcome"]
+            .astype(str)
+            .str.casefold()
+            .isin({"draw", "tie", "empate"})
+        ]
+    if matches.empty:
+        return None, None
+    best_price = float(matches["decimal_odds"].max())
+    best_rows = matches.loc[matches["decimal_odds"] == best_price]
+    bookmakers = best_rows["bookmaker_title"].fillna(
+        best_rows["bookmaker"]
+    ).dropna().astype(str).unique()
+    return best_price, " / ".join(sorted(bookmakers))
+
+
+def _format_cop(amount: float) -> str:
+    return f"${amount:,.0f} COP".replace(",", ".")
+
+
+def _render_betting_simulator(
+    fixtures: pd.DataFrame,
+    forecasts: pd.DataFrame,
+    odds: pd.DataFrame,
+) -> None:
+    st.divider()
+    st.header("Simulador de Apuestas (Sencillas vs. Parlay)")
+    st.caption(
+        "Simulación matemática educativa basada en probabilidades experimentales. "
+        "No envía apuestas ni garantiza resultados."
+    )
+    budget = st.number_input(
+        "Presupuesto total (COP)",
+        min_value=0,
+        value=10_000,
+        step=1_000,
+        format="%d",
+        key="bet_simulator_budget",
+    )
+
+    if fixtures.empty or forecasts.empty:
+        st.info("No hay fixtures con pronósticos 1X2 disponibles para simular.")
+        return
+
+    now = pd.Timestamp(datetime.now(timezone.utc))
+    upcoming = fixtures.copy()
+    upcoming["commence_time"] = pd.to_datetime(
+        upcoming["commence_time"], errors="coerce", utc=True
+    )
+    upcoming = upcoming.loc[upcoming["commence_time"] > now]
+    probability_columns = [
+        "home_win_probability",
+        "draw_probability",
+        "away_win_probability",
+    ]
+    forecast_view = forecasts.loc[
+        :, ["source_id", *probability_columns]
+    ].dropna(subset=probability_columns)
+    eligible = upcoming.merge(
+        forecast_view,
+        on="source_id",
+        how="inner",
+        validate="one_to_one",
+    )
+    if eligible.empty:
+        st.info("No hay próximos partidos con predicción 1X2 disponible.")
+        return
+
+    fixture_labels = {
+        row.source_id: (
+            f"{row.home_team} vs {row.away_team} — "
+            f"{row.commence_time.tz_convert('America/Bogota'):%Y-%m-%d %H:%M}"
+        )
+        for row in eligible.itertuples(index=False)
+    }
+    selected_ids = st.multiselect(
+        f"Selecciona partidos (máximo {MAX_SELECTIONS} para calcular "
+        "todos los escenarios)",
+        options=list(fixture_labels),
+        format_func=lambda source_id: fixture_labels[source_id],
+        max_selections=MAX_SELECTIONS,
+        key="bet_simulator_fixtures",
+    )
+    if not selected_ids:
+        st.info("Selecciona al menos un partido para configurar la simulación.")
+        return
+
+    latest_odds = _latest_odds_snapshots(odds, fixtures)
+    fixture_by_id = eligible.set_index("source_id")
+    selected_bets: list[BetSelection] = []
+    missing_prices: list[str] = []
+    for source_id in selected_ids:
+        fixture = fixture_by_id.loc[source_id]
+        with st.container(border=True):
+            selection_rows = st.columns([2.4, 1.5, 1, 1.5, 1.7])
+            result_column = selection_rows[1]
+            probability_column = selection_rows[2]
+            price_column = selection_rows[3]
+            reference_column = selection_rows[4]
+            selection_rows[0].markdown(
+                f"**{fixture['home_team']} vs {fixture['away_team']}**"
+            )
+            result_labels = {
+                "1": f"1 - {fixture['home_team']}",
+                "X": "X - Empate",
+                "2": f"2 - {fixture['away_team']}",
+            }
+            result = result_column.selectbox(
+                "Resultado 1X2",
+                options=["1", "X", "2"],
+                format_func=result_labels.__getitem__,
+                key=f"bet_simulator_result_{source_id}",
+            )
+            if result == "1":
+                model_probability = float(fixture["home_win_probability"])
+            elif result == "2":
+                model_probability = float(fixture["away_win_probability"])
+            else:
+                model_probability = float(fixture["draw_probability"])
+            probability_column.metric("P_modelo", f"{model_probability:.2%}")
+
+            reference_price, reference_bookmakers = _best_simulator_quote(
+                latest_odds,
+                source_id,
+                result,
+                str(fixture["home_team"]),
+                str(fixture["away_team"]),
+            )
+            price = price_column.number_input(
+                "Cuota decimal",
+                min_value=1.01,
+                value=reference_price,
+                step=0.01,
+                format="%.2f",
+                placeholder="Ingresa la cuota",
+                key=f"bet_simulator_odds_{source_id}_{result}",
+            )
+            if reference_price is None:
+                reference_column.caption(
+                    "Sin cuota observada; ingresa tu cuota local."
+                )
+            else:
+                reference_column.caption(
+                    f"Mejor snapshot: {reference_price:.2f} "
+                    f"({reference_bookmakers or 'casa no identificada'})"
+                )
+            if price is None:
+                missing_prices.append(fixture_labels[source_id])
+            else:
+                selected_bets.append(
+                    BetSelection(
+                        probability=model_probability,
+                        decimal_odds=float(price),
+                    )
+                )
+
+    if missing_prices:
+        st.warning(
+            "Ingresa una cuota decimal para cada selección sin cuota observada "
+            "antes de calcular."
+        )
+        return
+
+    try:
+        simulation = simulate_betting_modes(selected_bets, float(budget))
+    except ValueError as exc:
+        st.error(f"No se pudo completar la simulación: {exc}")
+        return
+
+    parlay_column, singles_column = st.columns(2)
+    with parlay_column:
+        st.subheader("Jugar en Parlay")
+        metrics = st.columns(2)
+        metrics[0].metric(
+            "Probabilidad de acertar todo",
+            f"{simulation.parlay.win_probability:.2%}",
+        )
+        metrics[1].metric(
+            "Cuota combinada",
+            f"{simulation.parlay.combined_odds:.2f}",
+        )
+        metrics = st.columns(2)
+        metrics[0].metric(
+            "Pago si acierta",
+            _format_cop(simulation.parlay.payout_if_won),
+        )
+        metrics[1].metric(
+            "Ganancia neta si acierta",
+            _format_cop(simulation.parlay.net_profit_if_won),
+        )
+        st.metric(
+            "Valor esperado (EV)",
+            f"{simulation.parlay.expected_value_ratio:+.2%}",
+        )
+
+    with singles_column:
+        st.subheader("Jugar en Sencillas")
+        metrics = st.columns(2)
+        metrics[0].metric(
+            "Probabilidad de salir con ganancia",
+            f"{simulation.singles.probability_net_profit:.2%}",
+        )
+        metrics[1].metric(
+            "Probabilidad de perder todo",
+            f"{simulation.singles.probability_lose_all:.2%}",
+        )
+        metrics = st.columns(2)
+        metrics[0].metric(
+            "Monto por apuesta",
+            _format_cop(simulation.singles.stake_per_bet),
+        )
+        metrics[1].metric(
+            "Cuota promedio",
+            f"{simulation.singles.average_odds:.2f}",
+        )
+        metrics = st.columns(2)
+        metrics[0].metric(
+            "Pago máximo posible",
+            _format_cop(simulation.singles.max_payout),
+        )
+        metrics[1].metric(
+            "Pago promedio esperado",
+            _format_cop(simulation.singles.expected_payout),
+        )
+        metrics = st.columns(2)
+        metrics[0].metric(
+            "Ganancia neta esperada",
+            _format_cop(simulation.singles.expected_net_profit),
+        )
+        metrics[1].metric(
+            "Valor esperado (EV)",
+            f"{simulation.singles.expected_value_ratio:+.2%}",
+        )
+
+    st.caption(
+        "Los escenarios exactos suponen independencia entre partidos; las "
+        "correlaciones entre resultados no están modeladas. EV se expresa como "
+        "retorno esperado relativo al monto invertido."
+    )
 
 
 def _render_odds_panel(
@@ -992,6 +1262,7 @@ def _render_dashboard() -> None:
         )
 
     _render_odds_panel(odds, forecasts, fixtures)
+    _render_betting_simulator(filtered_fixtures, forecasts, odds)
     _render_news_panel(filtered_fixtures)
 
     st.divider()

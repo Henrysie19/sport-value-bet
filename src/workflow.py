@@ -58,7 +58,7 @@ def list_soccer_sports() -> list[dict[str, object]]:
     ]
 
 
-def _odds_team_key(name: str) -> str:
+def normalize_odds_team_key(name: str) -> str:
     key = normalize_team_key(name)
     return key.removeprefix("fc ").removesuffix(" sk")
 
@@ -78,12 +78,12 @@ def link_odds_to_fixtures(
     fixture_rows["commence_time"] = pd.to_datetime(
         fixture_rows["commence_time"], errors="coerce", utc=True
     )
-    fixture_rows["home_key"] = fixture_rows["home_team"].map(_odds_team_key)
-    fixture_rows["away_key"] = fixture_rows["away_team"].map(_odds_team_key)
+    fixture_rows["home_key"] = fixture_rows["home_team"].map(normalize_odds_team_key)
+    fixture_rows["away_key"] = fixture_rows["away_team"].map(normalize_odds_team_key)
 
     for event in linked.drop_duplicates(["sport_key", "event_id"]).itertuples(index=False):
-        home_key = _odds_team_key(event.home_team)
-        away_key = _odds_team_key(event.away_team)
+        home_key = normalize_odds_team_key(event.home_team)
+        away_key = normalize_odds_team_key(event.away_team)
         commence_time = pd.to_datetime(event.commence_time, errors="coerce", utc=True)
         if not home_key or not away_key or pd.isna(commence_time):
             continue
