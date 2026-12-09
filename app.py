@@ -21,9 +21,20 @@ from src.database import (
     read_odds_snapshots,
     read_team_venues,
     save_match_outcomes,
+    get_engine,
     insert_forecasts_once,
 )
 from src.modeling import RESULT_LABELS, predict_upcoming
+from src.paper_trading import (
+    PaperTradingSelection,
+    build_bankroll_curve,
+    calculate_current_bankroll,
+    compare_settled_strategies,
+    freeze_ladder_portfolio,
+    read_paper_trading_records,
+    settle_pending_portfolios,
+    suggested_journey_stake,
+)
 from src.sources import DataSourceError
 from src.simulator import (
     MAX_SELECTIONS,
@@ -437,11 +448,21 @@ def _render_manual_results(
         except (SQLAlchemyError, ValueError) as exc:
             st.error(f"No se pudieron guardar los marcadores: {exc}")
         else:
-            st.success(
-                f"Marcadores guardados: {saved}; anotaciones eliminadas: {cleared}."
-            )
-            st.session_state["outcome_editor_revision"] = editor_revision + 1
-            st.rerun()
+            try:
+                with get_engine().begin() as connection:
+                    settled_tickets = settle_pending_portfolios(connection)
+            except (SQLAlchemyError, RuntimeError, ValueError) as exc:
+                st.error(
+                    "Los marcadores se guardaron, pero no se pudieron liquidar "
+                    f"los tickets pendientes: {exc}"
+                )
+            else:
+                st.success(
+                    f"Marcadores guardados: {saved}; anotaciones eliminadas: "
+                    f"{cleared}; tickets liquidados: {settled_tickets}."
+                )
+                st.session_state["outcome_editor_revision"] = editor_revision + 1
+                st.rerun()
 
     results["Resultado estimado"] = results["predicted_result"].fillna("")
     results["Marcador predicho"] = results["predicted_score"].fillna("")
@@ -676,6 +697,255 @@ def _format_cop(amount: float) -> str:
     return f"${amount:,.0f} COP".replace(",", ".")
 
 
+def _render_paper_trading_history(
+    starting_bankroll: float,
+    portfolios: pd.DataFrame,
+    tickets: pd.DataFrame,
+    legs: pd.DataFrame,
+    benchmarks: pd.DataFrame,
+    settled_tickets: int,
+) -> None:
+    recalculate = st.button(
+        "🔄 Recalcular / Liquidar pendientes",
+        key="paper_trading_recalculate",
+    )
+    if recalculate:
+        st.success(f"Tickets liquidados en esta revisión: {settled_tickets}.")
+
+    settled_portfolios = portfolios.loc[portfolios["status"] == "SETTLED"]
+    total_invested = sum(
+        (float(value) for value in settled_portfolios["total_stake_cop"]),
+        start=0.0,
+    )
+    total_return = sum(
+        (
+            float(value)
+            for value in settled_portfolios["total_return_cop"].dropna()
+        ),
+        start=0.0,
+    )
+    net_profit = sum(
+        (float(value) for value in settled_portfolios["net_profit_cop"].dropna()),
+        start=0.0,
+    )
+    settled_stake = sum(
+        (float(value) for value in settled_portfolios["total_stake_cop"]),
+        start=0.0,
+    )
+    roi = net_profit / settled_stake * 100 if settled_stake else None
+    recovered_shields = 0
+    for portfolio in settled_portfolios.itertuples(index=False):
+        shield = tickets.loc[
+            (tickets["portfolio_id"] == portfolio.id)
+            & (tickets["tier_name"] == "Segura (Escudo)")
+        ]
+        if (
+            not shield.empty
+            and float(shield.iloc[0]["payout_cop"])
+            >= float(portfolio.total_stake_cop)
+        ):
+            recovered_shields += 1
+    survival_rate = (
+        recovered_shields / len(settled_portfolios) * 100
+        if not settled_portfolios.empty
+        else None
+    )
+
+    metrics = st.columns(5)
+    metrics[0].metric("Total Invertido Simulado", _format_cop(total_invested))
+    metrics[1].metric("Retorno Total Acumulado", _format_cop(total_return))
+    metrics[2].metric("Ganancia / Pérdida Neta", _format_cop(net_profit))
+    metrics[3].metric("ROI Global", f"{roi:.2f}%" if roi is not None else "—")
+    metrics[4].metric(
+        "Supervivencia del Escudo (≥100%)",
+        f"{survival_rate:.1f}%" if survival_rate is not None else "—",
+    )
+    st.caption(
+        "El ROI y la supervivencia consideran solo portafolios liquidados; el total "
+        "invertido incluye también los que siguen pendientes. El Escudo sobrevive "
+        "cuando su pago recupera al menos el presupuesto total de la jornada."
+    )
+
+    curves = {}
+    for strategy, label in (
+        ("ladder", "Estrategia Escalera"),
+        ("singles", "Sencillas iguales"),
+        ("parlay", "Parlay puro"),
+    ):
+        curve = build_bankroll_curve(
+            portfolios,
+            benchmarks,
+            starting_bankroll,
+            strategy,
+        )
+        curves[label] = curve.set_index("timestamp")["bankroll_cop"]
+    bankroll_chart = pd.concat(curves, axis=1).sort_index().ffill()
+    st.subheader("Bankroll Tracker · comparación de estrategias")
+    st.line_chart(bankroll_chart, width="stretch")
+    st.caption(
+        "Cada curva parte del saldo inicial y suma la utilidad o pérdida neta al "
+        "liquidar cada jornada. Los benchmarks se calculan con las mismas selecciones, "
+        "cuotas congeladas y presupuesto."
+    )
+
+    comparison = compare_settled_strategies(portfolios, benchmarks)
+    if comparison.empty:
+        st.info(
+            "La comparación histórica aparecerá cuando una jornada esté liquidada "
+            "y todos sus partidos tengan marcador registrado."
+        )
+    else:
+        comparison_stake = sum(
+            float(
+                portfolios.loc[
+                    portfolios["id"] == portfolio_id, "total_stake_cop"
+                ].iloc[0]
+            )
+            for portfolio_id in comparison["portfolio_id"]
+        )
+        strategy_columns = [
+            ("ladder", "Estrategia Escalera"),
+            ("singles", "Sencillas iguales"),
+            ("parlay", "Parlay puro"),
+        ]
+        comparison_metrics = st.columns(3)
+        for column, (prefix, title) in zip(comparison_metrics, strategy_columns):
+            net = float(comparison[f"{prefix}_net_profit_cop"].sum())
+            strategy_roi = net / comparison_stake * 100 if comparison_stake else 0
+            column.metric(
+                f"{title} · utilidad comparada",
+                _format_cop(net),
+                delta=f"ROI {strategy_roi:.2f}%",
+            )
+
+        comparison_display = comparison.merge(
+            portfolios.loc[:, ["id", "notes"]],
+            left_on="portfolio_id",
+            right_on="id",
+            how="left",
+            validate="one_to_one",
+        )
+        comparison_display["Fecha"] = pd.to_datetime(
+            comparison_display["created_at"], errors="coerce", utc=True
+        ).dt.tz_convert("America/Bogota")
+        comparison_display["Casa"] = comparison_display["notes"].fillna("—")
+        comparison_display = comparison_display.rename(
+            columns={
+                "ladder_return_cop": "Retorno Escalera (COP)",
+                "ladder_net_profit_cop": "Utilidad Escalera (COP)",
+                "singles_return_cop": "Retorno Sencillas (COP)",
+                "singles_net_profit_cop": "Utilidad Sencillas (COP)",
+                "parlay_return_cop": "Retorno Parlay (COP)",
+                "parlay_net_profit_cop": "Utilidad Parlay (COP)",
+            }
+        )
+        st.dataframe(
+            comparison_display.loc[
+                :,
+                [
+                    "portfolio_id",
+                    "Fecha",
+                    "Casa",
+                    "Retorno Escalera (COP)",
+                    "Utilidad Escalera (COP)",
+                    "Retorno Sencillas (COP)",
+                    "Utilidad Sencillas (COP)",
+                    "Retorno Parlay (COP)",
+                    "Utilidad Parlay (COP)",
+                ],
+            ].rename(columns={"portfolio_id": "Portafolio"}),
+            hide_index=True,
+            width="stretch",
+        )
+
+    portfolio_display = portfolios.copy()
+    portfolio_display["Fecha"] = pd.to_datetime(
+        portfolio_display["created_at"], errors="coerce", utc=True
+    ).dt.tz_convert("America/Bogota")
+    portfolio_display["Casa"] = portfolio_display["notes"].fillna("—")
+    portfolio_display["Monto apostado (COP)"] = portfolio_display[
+        "total_stake_cop"
+    ].map(float)
+    portfolio_display["Retorno (COP)"] = portfolio_display[
+        "total_return_cop"
+    ].map(lambda value: float(value) if pd.notna(value) else None)
+    portfolio_display["Utilidad neta (COP)"] = portfolio_display[
+        "net_profit_cop"
+    ].map(lambda value: float(value) if pd.notna(value) else None)
+    st.subheader("Portafolios congelados")
+    if portfolio_display.empty:
+        st.info("Aún no hay portafolios congelados en Paper Trading.")
+    else:
+        st.dataframe(
+            portfolio_display.loc[
+                :,
+                [
+                    "Fecha",
+                    "Casa",
+                    "Monto apostado (COP)",
+                    "status",
+                    "Retorno (COP)",
+                    "Utilidad neta (COP)",
+                ],
+            ].rename(columns={"status": "Estado"}),
+            hide_index=True,
+            width="stretch",
+        )
+
+    for portfolio in portfolios.itertuples(index=False):
+        with st.expander(
+            f"Portafolio #{portfolio.id} — {portfolio.status}",
+        ):
+            portfolio_tickets = tickets.loc[
+                tickets["portfolio_id"] == portfolio.id
+            ]
+            for ticket in portfolio_tickets.itertuples(index=False):
+                st.markdown(f"**{ticket.tier_name}** · {ticket.status}")
+                st.caption(
+                    f"Monto: {_format_cop(float(ticket.stake_cop))} · "
+                    f"Cuota combinada: {float(ticket.combined_odds):.2f} · "
+                    f"Probabilidad modelo: {float(ticket.model_prob):.2%} · "
+                    f"Retorno: {_format_cop(float(ticket.payout_cop))}"
+                )
+                ticket_legs = legs.loc[legs["ticket_id"] == ticket.id]
+                if ticket_legs.empty:
+                    st.caption("Nivel sin selecciones activas en esta simulación.")
+                    continue
+                leg_display = ticket_legs.rename(
+                    columns={
+                        "match_label": "Partido",
+                        "kickoff_utc": "Inicio UTC",
+                        "selection": "Selección 1X2",
+                        "frozen_odds": "Cuota congelada",
+                        "frozen_model_prob": "Prob. modelo congelada",
+                        "leg_status": "Estado",
+                    }
+                ).loc[
+                    :,
+                    [
+                        "Partido",
+                        "Inicio UTC",
+                        "Selección 1X2",
+                        "Cuota congelada",
+                        "Prob. modelo congelada",
+                        "Estado",
+                    ],
+                ]
+                st.dataframe(
+                    leg_display,
+                    hide_index=True,
+                    width="stretch",
+                    column_config={
+                        "Cuota congelada": st.column_config.NumberColumn(
+                            format="%.2f"
+                        ),
+                        "Prob. modelo congelada": st.column_config.NumberColumn(
+                            format="%.1%"
+                        ),
+                    },
+                )
+
+
 def _render_ladder_results(simulation: LadderSimulation) -> None:
     if simulation.safe_cap_applied:
         st.warning(
@@ -741,17 +1011,87 @@ def _render_betting_simulator(
         "Simulación matemática educativa basada en probabilidades experimentales. "
         "No envía apuestas ni garantiza resultados."
     )
+    try:
+        with get_engine().begin() as connection:
+            settled_tickets = settle_pending_portfolios(connection)
+        (
+            paper_portfolios,
+            paper_tickets,
+            paper_legs,
+            paper_benchmarks,
+        ) = read_paper_trading_records()
+    except (SQLAlchemyError, RuntimeError, ValueError) as exc:
+        st.error(f"No se pudo cargar Paper Trading: {exc}")
+        return
+
+    bankroll_column, info_column = st.columns([1, 2])
+    with bankroll_column:
+        starting_bankroll = st.number_input(
+            "Saldo inicial simulado (COP)",
+            min_value=0,
+            value=200_000,
+            step=10_000,
+            format="%d",
+            key="paper_starting_bankroll",
+        )
+    available_bankroll = calculate_current_bankroll(
+        paper_portfolios,
+        starting_bankroll,
+    )
+    suggested_budget = suggested_journey_stake(available_bankroll)
+    previous_suggestion = st.session_state.get("_paper_last_suggested_budget")
+    current_budget = st.session_state.get("bet_simulator_budget")
+    if (
+        current_budget is None
+        or previous_suggestion is None
+        or current_budget == previous_suggestion
+    ):
+        st.session_state["bet_simulator_budget"] = suggested_budget
+    st.session_state["_paper_last_suggested_budget"] = suggested_budget
+    with info_column:
+        balance_metrics = st.columns(2)
+        balance_metrics[0].metric(
+            "Banca disponible",
+            _format_cop(float(available_bankroll)),
+        )
+        balance_metrics[1].metric(
+            "Monto sugerido por jornada (5%)",
+            _format_cop(suggested_budget),
+        )
     budget = st.number_input(
         "Presupuesto total (COP)",
         min_value=0,
-        value=10_000,
-        step=1_000,
+        step=100,
         format="%d",
         key="bet_simulator_budget",
     )
+    st.caption(
+        "El presupuesto sugerido se calcula sobre la banca disponible y se redondea "
+        "a COP 100, con mínimo COP 5.000. Puedes editarlo; cada portafolio conserva "
+        "el monto real congelado."
+    )
+    single_tab, ladder_tab, history_tab = st.tabs(
+        [
+            "Sencillas vs. Parlay",
+            "Estrategia Escalera (Portafolio)",
+            "📊 Historial Paper Trading",
+        ]
+    )
+    with history_tab:
+        _render_paper_trading_history(
+            float(starting_bankroll),
+            paper_portfolios,
+            paper_tickets,
+            paper_legs,
+            paper_benchmarks,
+            settled_tickets,
+        )
 
     if fixtures.empty or forecasts.empty:
-        st.info("No hay fixtures con pronósticos 1X2 disponibles para simular.")
+        with single_tab:
+            st.info("No hay fixtures con pronósticos 1X2 disponibles para simular.")
+        with ladder_tab:
+            st.info("No hay fixtures con pronósticos 1X2 disponibles para simular.")
         return
 
     now = pd.Timestamp(datetime.now(timezone.utc))
@@ -775,7 +1115,10 @@ def _render_betting_simulator(
         validate="one_to_one",
     )
     if eligible.empty:
-        st.info("No hay próximos partidos con predicción 1X2 disponible.")
+        with single_tab:
+            st.info("No hay próximos partidos con predicción 1X2 disponible.")
+        with ladder_tab:
+            st.info("No hay próximos partidos con predicción 1X2 disponible.")
         return
 
     fixture_labels = {
@@ -797,6 +1140,7 @@ def _render_betting_simulator(
     latest_odds = _latest_odds_snapshots(odds, fixtures)
     fixture_by_id = eligible.set_index("source_id")
     selected_bets: list[BetSelection] = []
+    selected_paper_selections: list[PaperTradingSelection] = []
     missing_prices: list[str] = []
     for source_id in selected_ids:
         fixture = fixture_by_id.loc[source_id]
@@ -856,20 +1200,31 @@ def _render_betting_simulator(
             if price is None:
                 missing_prices.append(fixture_labels[source_id])
             else:
+                bet_label = (
+                    f"{fixture['home_team']} vs {fixture['away_team']} "
+                    f"({result_labels[result]})"
+                )
                 selected_bets.append(
                     BetSelection(
                         probability=model_probability,
                         decimal_odds=float(price),
-                        label=(
-                            f"{fixture['home_team']} vs {fixture['away_team']} "
-                            f"({result_labels[result]})"
+                        label=bet_label,
+                    )
+                )
+                selected_paper_selections.append(
+                    PaperTradingSelection(
+                        fixture_source_id=source_id,
+                        match_label=(
+                            f"{fixture['home_team']} vs {fixture['away_team']}"
                         ),
+                        bet_label=bet_label,
+                        kickoff_utc=fixture["commence_time"].to_pydatetime(),
+                        selection=result,
+                        frozen_odds=float(price),
+                        frozen_model_prob=model_probability,
                     )
                 )
 
-    single_tab, ladder_tab = st.tabs(
-        ["Sencillas vs. Parlay", "Estrategia Escalera (Portafolio)"]
-    )
     if not selected_ids:
         with single_tab:
             st.info("Selecciona al menos un partido para configurar la simulación.")
@@ -973,6 +1328,29 @@ def _render_betting_simulator(
             st.error(f"No se pudo completar la estrategia escalera: {exc}")
         else:
             _render_ladder_results(ladder)
+            notes = st.text_input(
+                "Casa de apuestas (opcional)",
+                value="Wplay",
+                max_chars=80,
+                key="paper_trading_notes",
+            )
+            if st.button(
+                "🔒 Congelar Portafolio en Paper Trading",
+                type="primary",
+                key="freeze_paper_trading_portfolio",
+            ):
+                try:
+                    portfolio_id = freeze_ladder_portfolio(
+                        ladder,
+                        selected_paper_selections,
+                        notes=notes,
+                    )
+                except (SQLAlchemyError, RuntimeError, ValueError) as exc:
+                    st.error(f"No se pudo congelar el portafolio: {exc}")
+                else:
+                    st.success(
+                        f"Portafolio #{portfolio_id} congelado en Paper Trading."
+                    )
 
 
 def _render_odds_panel(

@@ -133,6 +133,50 @@ class MarketNewsWorkflowTests(unittest.TestCase):
         )
         self.assertTrue(snapshots["source_id"].isna().all())
 
+    def test_links_irregular_club_aliases_between_fixture_and_odds_providers(self):
+        names = (
+            ("FC Barcelona", "Barcelona"),
+            ("AS Rom", "AS Roma"),
+            ("FC Bayern München", "Bayern Munich"),
+            ("Inter Mailand", "Inter Milan"),
+            ("FC Brügge", "Club Brugge"),
+            ("Sporting CP", "Sporting Lisbon"),
+            ("AEK Athen", "AEK Athens"),
+            ("Paris St. Germain", "Paris Saint Germain"),
+            ("Slavia Prag", "Slavia Praha"),
+            ("FK Bodö/Glimt", "Bodø/Glimt"),
+        )
+        fixtures = pd.DataFrame(
+            [
+                {
+                    "source_id": f"fixture:{index}",
+                    "commence_time": self.kickoff,
+                    "home_team": fixture_name,
+                    "away_team": "Opponent FC",
+                }
+                for index, (fixture_name, _) in enumerate(names)
+            ]
+        )
+        odds = pd.DataFrame(
+            [
+                {
+                    "sport_key": "soccer_test",
+                    "event_id": f"event:{index}",
+                    "commence_time": self.kickoff,
+                    "home_team": odds_name,
+                    "away_team": "Opponent",
+                }
+                for index, (_, odds_name) in enumerate(names)
+            ]
+        )
+
+        linked = link_odds_to_fixtures(odds, fixtures)
+
+        self.assertEqual(
+            linked["source_id"].tolist(),
+            [f"fixture:{index}" for index in range(len(names))],
+        )
+
     @patch("src.workflow.insert_odds_snapshots", return_value=3)
     @patch("src.workflow.read_fixtures")
     @patch("src.workflow.fetch_odds")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import math
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     Text,
     create_engine,
@@ -183,6 +185,94 @@ class MatchNews(Base):
     search_query: Mapped[str] = mapped_column(String(200), nullable=False)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class SimulatedPortfolio(Base):
+    __tablename__ = "simulated_portfolios"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    settled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    strategy_type: Mapped[str] = mapped_column(Text, nullable=False)
+    total_stake_cop: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    total_return_cop: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 2), nullable=True
+    )
+    net_profit_cop: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 2), nullable=True
+    )
+    roi_pct: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class SimulatedTicket(Base):
+    __tablename__ = "simulated_tickets"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    portfolio_id: Mapped[int] = mapped_column(
+        ForeignKey("simulated_portfolios.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    tier_name: Mapped[str] = mapped_column(Text, nullable=False)
+    stake_cop: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    combined_odds: Mapped[Decimal] = mapped_column(Numeric(24, 8), nullable=False)
+    model_prob: Mapped[Decimal] = mapped_column(Numeric(14, 10), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    payout_cop: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default="0"
+    )
+
+
+class SimulatedTicketLeg(Base):
+    __tablename__ = "simulated_ticket_legs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ticket_id: Mapped[int] = mapped_column(
+        ForeignKey("simulated_tickets.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    fixture_source_id: Mapped[str] = mapped_column(
+        ForeignKey("fixtures.source_id", ondelete="RESTRICT"), nullable=False
+    )
+    match_label: Mapped[str] = mapped_column(Text, nullable=False)
+    kickoff_utc: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    selection: Mapped[str] = mapped_column(String(1), nullable=False)
+    frozen_odds: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
+    frozen_model_prob: Mapped[Decimal] = mapped_column(Numeric(14, 10), nullable=False)
+    leg_status: Mapped[str] = mapped_column(String(20), nullable=False)
+
+
+class SimulatedPortfolioBenchmark(Base):
+    __tablename__ = "simulated_portfolio_benchmarks"
+
+    portfolio_id: Mapped[int] = mapped_column(
+        ForeignKey("simulated_portfolios.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    singles_return_cop: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False
+    )
+    singles_net_profit_cop: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False
+    )
+    parlay_return_cop: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False
+    )
+    parlay_net_profit_cop: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False
+    )
+    calculated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 @lru_cache(maxsize=1)

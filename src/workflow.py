@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import re
+import unicodedata
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -26,10 +28,69 @@ from .sources import (
     OpenLigaDBParseReport,
     fetch_historical_matches,
     fetch_upcoming_fixtures,
-    normalize_team_key,
 )
 from .transform import normalize_odds
 from .venues import VenueDataError, fetch_team_venue
+
+
+TEAM_ALIASES = {
+    "rom": "roma",
+    "mailand": "milan",
+    "brugge": "club brugge",
+    "sporting": "sporting lisbon",
+    "athen": "athens",
+    "st germain": "saint germain",
+    "bodo glimt": "bodo glimt",
+    "fenerbahce": "fenerbahce",
+    "inter mailand": "inter milan",
+    "bayern munchen": "bayern munich",
+    "sporting cp": "sporting lisbon",
+    "sporting lissabon": "sporting lisbon",
+    "aek athen": "aek athens",
+    "paris st germain": "paris saint germain",
+    "slavia prag": "slavia praha",
+}
+_TEAM_CHARACTER_ALIASES = str.maketrans(
+    {
+        "ø": "o",
+        "Ø": "o",
+        "ü": "u",
+        "Ü": "u",
+        "ä": "a",
+        "Ä": "a",
+        "ö": "o",
+        "Ö": "o",
+        "š": "s",
+        "Š": "s",
+        "ß": "ss",
+        "æ": "ae",
+        "Æ": "ae",
+        "œ": "oe",
+        "Œ": "oe",
+    }
+)
+_CLUB_PREFIXES = {
+    "fc",
+    "cf",
+    "sc",
+    "fk",
+    "sk",
+    "ssc",
+    "as",
+    "rc",
+    "vfb",
+    "ac",
+    "afc",
+    "bsc",
+    "tsg",
+}
+_CLUB_SUFFIXES = _CLUB_PREFIXES | {
+    "1907",
+    "istanbul",
+    "lissabon",
+    "rotterdam",
+    "prag",
+}
 
 
 def ingest_history() -> tuple[
@@ -59,8 +120,56 @@ def list_soccer_sports() -> list[dict[str, object]]:
 
 
 def normalize_odds_team_key(name: str) -> str:
-    key = normalize_team_key(name)
-    return key.removeprefix("fc ").removesuffix(" sk")
+    if not isinstance(name, str):
+        raise ValueError("El nombre del equipo debe ser texto.")
+    transliterated = name.translate(_TEAM_CHARACTER_ALIASES)
+    decomposed = unicodedata.normalize("NFKD", transliterated)
+    ascii_name = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+    key = re.sub(r"[^a-z0-9]+", " ", ascii_name.casefold()).strip()
+    if not key:
+        return ""
+    if key in TEAM_ALIASES:
+        return TEAM_ALIASES[key]
+
+    tokens = key.split()
+    while tokens and tokens[0] in _CLUB_PREFIXES:
+        tokens.pop(0)
+    while tokens and tokens[-1] in _CLUB_SUFFIXES:
+        tokens.pop()
+    if not tokens:
+        return ""
+
+    key = " ".join(tokens)
+    if key in TEAM_ALIASES:
+        return TEAM_ALIASES[key]
+
+    aliased: list[str] = []
+    index = 0
+    while index < len(tokens):
+        if (
+            index + 1 < len(tokens)
+            and " ".join(tokens[index : index + 2]) in TEAM_ALIASES
+        ):
+            alias = TEAM_ALIASES[" ".join(tokens[index : index + 2])]
+            aliased.extend(alias.split())
+            index += 2
+            continue
+        token = tokens[index]
+        alias = TEAM_ALIASES.get(token, token)
+        if alias == "club brugge" and aliased and aliased[-1] == "club":
+            aliased.append("brugge")
+        elif alias == "sporting lisbon" and index + 1 < len(tokens) and tokens[
+            index + 1
+        ] in {"lisbon", "lissabon"}:
+            aliased.append(token)
+        else:
+            aliased.extend(alias.split())
+        index += 1
+    return re.sub(r"\s+", " ", " ".join(aliased)).strip()
 
 
 def link_odds_to_fixtures(
