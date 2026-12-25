@@ -5,13 +5,18 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, time, timezone
+from typing import Iterable
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from .database import (
     create_schema,
     insert_odds_snapshots,
+    read_odds_snapshots,
+    update_odds_snapshot_fixture_links,
+    update_fixture_kickoffs,
     read_historical_matches,
     read_fixtures,
     upsert_match_news,
@@ -25,6 +30,7 @@ from .modeling import evaluate_competition
 from .news import fetch_match_news
 from .sources import (
     ColombiaParseReport,
+    OpenFootballParseReport,
     OpenLigaDBParseReport,
     fetch_historical_matches,
     fetch_upcoming_fixtures,
@@ -49,6 +55,12 @@ TEAM_ALIASES = {
     "aek athen": "aek athens",
     "paris st germain": "paris saint germain",
     "slavia prag": "slavia praha",
+}
+FIXTURE_TIMEZONES = {
+    "england_premier_league": "Europe/London",
+    "france_ligue_1": "Europe/Paris",
+    "italy_serie_a": "Europe/Rome",
+    "spain_la_liga": "Europe/Madrid",
 }
 _TEAM_CHARACTER_ALIASES = str.maketrans(
     {
@@ -94,19 +106,63 @@ _CLUB_SUFFIXES = _CLUB_PREFIXES | {
 
 
 def ingest_history() -> tuple[
-    int, list[ColombiaParseReport], list[OpenLigaDBParseReport]
+    int,
+    list[ColombiaParseReport],
+    list[OpenLigaDBParseReport],
+    list[OpenFootballParseReport],
 ]:
     create_schema()
-    matches, colombia_reports, openligadb_reports = fetch_historical_matches()
+    (
+        matches,
+        colombia_reports,
+        openligadb_reports,
+        openfootball_reports,
+    ) = fetch_historical_matches()
     saved = upsert_historical_matches(matches)
-    return saved, colombia_reports, openligadb_reports
+    return saved, colombia_reports, openligadb_reports, openfootball_reports
 
 
-def refresh_fixtures() -> tuple[pd.DataFrame, int]:
+def refresh_fixtures(
+    thesportsdb_league_ids: Iterable[str] | None = None,
+    competition_keys: Iterable[str] | None = None,
+) -> tuple[pd.DataFrame, int]:
     create_schema()
-    fixtures = fetch_upcoming_fixtures()
+    fixtures = fetch_upcoming_fixtures(
+        thesportsdb_league_ids=thesportsdb_league_ids,
+        competition_keys=competition_keys,
+    )
     saved = upsert_fixtures(fixtures)
+    sync_odds_fixture_links()
     return fixtures, saved
+
+
+def fixture_is_simulatable(
+    commence_time: object,
+    local_kickoff: object,
+    now: datetime | pd.Timestamp | None = None,
+    competition_key: str | None = None,
+) -> bool:
+    cutoff = pd.Timestamp(now or datetime.now(timezone.utc))
+    if cutoff.tzinfo is None:
+        raise ValueError("now debe incluir zona horaria.")
+    kickoff = pd.to_datetime(commence_time, errors="coerce", utc=True)
+    if pd.isna(kickoff):
+        raise ValueError("commence_time debe ser una fecha válida.")
+    if pd.notna(local_kickoff):
+        return bool(kickoff > cutoff.tz_convert("UTC"))
+    timezone_name = FIXTURE_TIMEZONES.get(
+        competition_key or "",
+        "America/Bogota",
+    )
+    match_day = kickoff.tz_convert(timezone_name).date()
+    earliest_possible_kickoff = pd.Timestamp(
+        datetime.combine(
+            match_day,
+            time.min,
+            tzinfo=ZoneInfo(timezone_name),
+        )
+    ).tz_convert("UTC")
+    return bool(earliest_possible_kickoff > cutoff.tz_convert("UTC"))
 
 
 def list_soccer_sports() -> list[dict[str, object]]:
@@ -181,9 +237,16 @@ def link_odds_to_fixtures(
     if linked.empty or fixtures.empty:
         return linked
 
-    fixture_rows = fixtures.loc[
-        :, ["source_id", "commence_time", "home_team", "away_team"]
-    ].copy()
+    fixture_columns = ["source_id", "commence_time", "home_team", "away_team"]
+    has_kickoff_confirmation = "local_kickoff" in fixtures.columns
+    if has_kickoff_confirmation:
+        fixture_columns.append("local_kickoff")
+    fixture_rows = fixtures.loc[:, fixture_columns].copy()
+    fixture_rows["kickoff_confirmed"] = (
+        fixture_rows["local_kickoff"].notna()
+        if has_kickoff_confirmation
+        else True
+    )
     fixture_rows["commence_time"] = pd.to_datetime(
         fixture_rows["commence_time"], errors="coerce", utc=True
     )
@@ -197,14 +260,26 @@ def link_odds_to_fixtures(
         if not home_key or not away_key or pd.isna(commence_time):
             continue
         candidates = fixture_rows.loc[
-            (fixture_rows["home_key"] == home_key)
-            & (fixture_rows["away_key"] == away_key)
+            (
+                (fixture_rows["home_key"] == home_key)
+                & (fixture_rows["away_key"] == away_key)
+            )
+            | (
+                (fixture_rows["home_key"] == away_key)
+                & (fixture_rows["away_key"] == home_key)
+            )
         ].copy()
         candidates["time_delta"] = (
             candidates["commence_time"] - commence_time
         ).abs()
         candidates = candidates.loc[
-            candidates["time_delta"] <= pd.Timedelta(hours=3)
+            candidates["time_delta"]
+            <= candidates["kickoff_confirmed"].map(
+                {
+                    True: pd.Timedelta(hours=3),
+                    False: pd.Timedelta(hours=36),
+                }
+            )
         ].sort_values("time_delta")
         if candidates.empty:
             continue
@@ -253,6 +328,42 @@ def link_odds_snapshots_to_fixtures(
     return linked
 
 
+def sync_odds_fixture_links() -> tuple[int, int]:
+    create_schema()
+    snapshots = read_odds_snapshots()
+    fixtures = read_fixtures()
+    if snapshots.empty:
+        return 0, 0
+    linked = link_odds_snapshots_to_fixtures(snapshots, fixtures)
+    if "snapshot_id" not in linked.columns:
+        return 0, int(linked["source_id"].notna().sum())
+
+    changed_mask = (
+        linked["source_id"].fillna("")
+        != snapshots["source_id"].fillna("")
+    )
+    changed_links = linked.loc[
+        changed_mask,
+        ["snapshot_id", "source_id"],
+    ]
+    updated = update_odds_snapshot_fixture_links(changed_links)
+    matched = int(linked["source_id"].notna().sum())
+    exact_times = linked.loc[
+        linked["source_id"].notna()
+        & linked["commence_time"].notna()
+        & linked["retrieved_at"].notna(),
+        ["source_id", "commence_time", "retrieved_at"],
+    ].sort_values("retrieved_at", ascending=False)
+    exact_times = exact_times.drop_duplicates("source_id", keep="first")
+    kickoff_updates = exact_times.assign(
+        local_kickoff=pd.to_datetime(
+            exact_times["commence_time"], utc=True
+        ).dt.tz_convert("America/Bogota")
+    ).loc[:, ["source_id", "commence_time", "local_kickoff"]]
+    update_fixture_kickoffs(kickoff_updates)
+    return updated, matched
+
+
 def refresh_odds(
     sport_key: str,
     *,
@@ -273,6 +384,16 @@ def refresh_odds(
     odds = link_odds_to_fixtures(odds, read_fixtures())
     odds["retrieved_at"] = datetime.now(timezone.utc)
     saved = insert_odds_snapshots(odds)
+    exact_times = odds.loc[
+        odds["source_id"].notna() & odds["commence_time"].notna(),
+        ["source_id", "commence_time"],
+    ].drop_duplicates("source_id", keep="last")
+    kickoff_updates = exact_times.assign(
+        local_kickoff=pd.to_datetime(
+            exact_times["commence_time"], utc=True
+        ).dt.tz_convert("America/Bogota")
+    ).loc[:, ["source_id", "commence_time", "local_kickoff"]]
+    update_fixture_kickoffs(kickoff_updates)
     matched_events = int(
         odds.loc[odds["source_id"].notna(), ["sport_key", "event_id"]]
         .drop_duplicates()

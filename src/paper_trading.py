@@ -85,7 +85,9 @@ def freeze_ladder_portfolio(
 
     engine = engine or get_engine()
     with engine.begin() as conn:
-        fixture_ids = [selection.fixture_source_id for selection in prepared]
+        fixture_ids = sorted(
+            {selection.fixture_source_id for selection in prepared}
+        )
         fixtures = conn.execute(
             select(Fixture.source_id, Fixture.commence_time)
             .where(Fixture.source_id.in_(fixture_ids))
@@ -347,7 +349,7 @@ def settle_pending_portfolios(conn: Connection) -> int:
         ).scalar_one_or_none()
         if benchmark_exists is not None:
             continue
-        portfolio_legs = conn.execute(
+        portfolio_legs_query = (
             select(
                 SimulatedTicketLeg.fixture_source_id,
                 SimulatedTicketLeg.selection,
@@ -359,7 +361,12 @@ def settle_pending_portfolios(conn: Connection) -> int:
                 SimulatedTicket.id == SimulatedTicketLeg.ticket_id,
             )
             .where(SimulatedTicket.portfolio_id == portfolio_id)
+        )
+        portfolio_legs = conn.execute(
+            portfolio_legs_query.where(SimulatedTicket.tier_name != TIER_NAMES[0])
         ).all()
+        if not portfolio_legs:
+            portfolio_legs = conn.execute(portfolio_legs_query).all()
         if not portfolio_legs or any(
             leg_status == "PENDING"
             for _, _, _, leg_status in portfolio_legs
@@ -581,7 +588,6 @@ def _validate_frozen_selections(
     now: datetime,
 ) -> list[PaperTradingSelection]:
     by_label: dict[str, PaperTradingSelection] = {}
-    fixture_ids: set[str] = set()
     for selection in selections:
         if not isinstance(selection, PaperTradingSelection):
             raise ValueError("Cada partido congelado debe incluir sus datos completos.")
@@ -596,9 +602,6 @@ def _validate_frozen_selections(
             raise ValueError("El partido congelado necesita ID y etiquetas válidas.")
         if selection.bet_label in by_label:
             raise ValueError("Las etiquetas de selección deben ser únicas.")
-        if selection.fixture_source_id in fixture_ids:
-            raise ValueError("No se puede incluir el mismo fixture más de una vez.")
-        fixture_ids.add(selection.fixture_source_id)
         if selection.selection not in {"1", "X", "2"}:
             raise ValueError("La selección debe ser '1', 'X' o '2'.")
         kickoff = _require_aware_utc(
@@ -619,13 +622,20 @@ def _validate_frozen_selections(
         by_label[selection.bet_label] = selection
 
     ordered = simulation.ordered_selections
-    if len(ordered) != len(by_label):
-        raise ValueError("Los partidos congelados no coinciden con la simulación.")
     if len({selection.label for selection in ordered}) != len(ordered):
-        raise ValueError("Las etiquetas de la simulación deben ser únicas.")
+        raise ValueError("Las etiquetas de selección deben ser únicas.")
+    simulated_by_label = {
+        selection.label: selection
+        for selection in (
+            *ordered,
+            *simulation.safe_ticket.selections,
+        )
+    }
+    if len(simulated_by_label) != len(by_label):
+        raise ValueError("Los partidos congelados no coinciden con la simulación.")
     prepared: list[PaperTradingSelection] = []
-    for selection in ordered:
-        frozen = by_label.get(selection.label)
+    for label, selection in simulated_by_label.items():
+        frozen = by_label.get(label)
         if frozen is None:
             raise ValueError("Falta un partido seleccionado en los datos congelados.")
         if not math.isclose(

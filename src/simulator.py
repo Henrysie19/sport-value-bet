@@ -16,6 +16,8 @@ class BetSelection:
     probability: float
     decimal_odds: float
     label: str = ""
+    fixture_source_id: str | None = None
+    outcome: str | None = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +150,9 @@ def simulate_betting_modes(
 def simulate_ladder(
     selections: Sequence[BetSelection],
     budget: float,
+    shield_selection: BetSelection | None = None,
+    motor_selections: Sequence[BetSelection] | None = None,
+    emerging_selections: Sequence[BetSelection] | None = None,
 ) -> LadderSimulation:
     """Calcula una escalera de tres tickets y sus escenarios de retorno."""
     selections = tuple(
@@ -158,11 +163,31 @@ def simulate_ladder(
         )
     )
     count = len(selections)
-    safe_selection = selections[0]
+    if shield_selection is None:
+        safe_selection = selections[0]
+    else:
+        safe_selection = _validate_selections((shield_selection,), budget)[0]
+        selected_fixtures = {
+            selection.fixture_source_id
+            for selection in selections
+            if selection.fixture_source_id is not None
+        }
+        if (
+            safe_selection.fixture_source_id is not None
+            and safe_selection.fixture_source_id not in selected_fixtures
+        ):
+            raise ValueError(
+                "El partido del Escudo debe estar entre los partidos seleccionados."
+            )
+    separate_primary_bet = count == 1 and not any(
+        selection.fixture_source_id == safe_selection.fixture_source_id
+        and selection.outcome == safe_selection.outcome
+        for selection in selections
+    )
     raw_safe_stake = budget / safe_selection.decimal_odds
     safe_cap_applied = False
 
-    if count == 1:
+    if count == 1 and not separate_primary_bet:
         safe_stake = budget
     elif budget > 0 and raw_safe_stake >= 0.75 * budget:
         safe_stake = 0.75 * budget
@@ -172,7 +197,7 @@ def simulate_ladder(
 
     remainder = budget - safe_stake
     if count == 1:
-        medium_stake = 0.0
+        medium_stake = remainder if separate_primary_bet else 0.0
         emerging_stake = 0.0
     elif count == 2:
         medium_stake = remainder
@@ -185,21 +210,43 @@ def simulate_ladder(
 
     safe_ticket = _make_ladder_ticket(
         "Apuesta Segura (Escudo)",
-        selections[:1],
+        (safe_selection,),
         safe_stake,
+    )
+    if count >= 2:
+        default_motor_selections = selections[:2]
+    elif separate_primary_bet:
+        default_motor_selections = selections
+    else:
+        default_motor_selections = ()
+    medium_selections = _validate_tier_selections(
+        motor_selections,
+        selections,
+        default_motor_selections,
+        "Motor",
+    )
+    default_emerging_selections = selections if count >= 3 else ()
+    emerging_ticket_selections = _validate_tier_selections(
+        emerging_selections,
+        selections,
+        default_emerging_selections,
+        "Cohete",
     )
     medium_ticket = _make_ladder_ticket(
         "Apuesta Mediana (Motor)",
-        selections[:2] if count >= 2 else (),
+        medium_selections,
         medium_stake,
     )
     emerging_ticket = _make_ladder_ticket(
         "Apuesta Emergente (Cohete)",
-        selections if count >= 3 else (),
+        emerging_ticket_selections,
         emerging_stake,
     )
+    if medium_ticket.stake > 0 and not medium_ticket.selections:
+        raise ValueError("Motor necesita al menos una selección.")
+    if emerging_ticket.stake > 0 and not emerging_ticket.selections:
+        raise ValueError("Cohete necesita al menos una selección.")
     scenarios = _ladder_scenarios(
-        selections,
         safe_ticket,
         medium_ticket,
         emerging_ticket,
@@ -214,6 +261,27 @@ def simulate_ladder(
         scenarios=scenarios,
         safe_cap_applied=safe_cap_applied,
     )
+
+
+def _validate_tier_selections(
+    requested: Sequence[BetSelection] | None,
+    available: Sequence[BetSelection],
+    defaults: Sequence[BetSelection],
+    tier_name: str,
+) -> tuple[BetSelection, ...]:
+    if requested is None:
+        return tuple(defaults)
+    chosen = tuple(requested)
+    if any(not isinstance(selection, BetSelection) for selection in chosen):
+        raise ValueError(f"{tier_name} debe usar selecciones de apuestas válidas.")
+    if len(set(chosen)) != len(chosen):
+        raise ValueError(f"{tier_name} no puede repetir selecciones.")
+    if any(selection not in available for selection in chosen):
+        raise ValueError(
+            f"{tier_name} solo puede usar las selecciones principales configuradas."
+        )
+    selected = set(chosen)
+    return tuple(selection for selection in available if selection in selected)
 
 
 def _validate_selections(
@@ -242,6 +310,15 @@ def _validate_selections(
             raise ValueError("La cuota decimal debe ser mayor que 1.")
         if not isinstance(selection.label, str):
             raise ValueError("La descripción de la selección debe ser texto.")
+        if selection.fixture_source_id is not None and (
+            not isinstance(selection.fixture_source_id, str)
+            or not selection.fixture_source_id
+        ):
+            raise ValueError("El ID del partido debe ser texto no vacío.")
+        if (selection.fixture_source_id is None) != (selection.outcome is None):
+            raise ValueError("El partido y resultado deben especificarse juntos.")
+        if selection.outcome is not None and selection.outcome not in {"1", "X", "2"}:
+            raise ValueError("El resultado debe ser '1', 'X' o '2'.")
     return validated
 
 
@@ -266,66 +343,109 @@ def _make_ladder_ticket(
 
 
 def _ladder_scenarios(
-    selections: tuple[BetSelection, ...],
     safe_ticket: LadderTicket,
     medium_ticket: LadderTicket,
     emerging_ticket: LadderTicket,
     budget: float,
 ) -> tuple[LadderScenario, ...]:
-    probabilities = tuple(selection.probability for selection in selections)
-    safe_fails = _scenario(
-        "Falla el partido base P1",
-        1 - probabilities[0],
-        0,
-        budget,
+    tickets = (
+        ("Escudo", safe_ticket),
+        ("Motor", medium_ticket),
+        ("Cohete", emerging_ticket),
     )
-    if len(selections) == 1:
-        return (
-            safe_fails,
-            _scenario(
-                "Acierta el único partido P1",
-                probabilities[0],
-                safe_ticket.potential_payout,
-                budget,
-            ),
+    selections = tuple(
+        dict.fromkeys(
+            selection
+            for _, ticket in tickets
+            for selection in ticket.selections
+        )
+    )
+    group_for_selection: dict[BetSelection, tuple[str, str]] = {}
+    group_outcomes: dict[tuple[str, str], dict[str, float]] = {}
+    for index, selection in enumerate(selections):
+        if selection.fixture_source_id is None:
+            group = ("selection", str(index))
+            outcome = "hit"
+        else:
+            group = ("fixture", selection.fixture_source_id)
+            outcome = selection.outcome or ""
+        group_for_selection[selection] = group
+        outcomes = group_outcomes.setdefault(group, {})
+        existing_probability = outcomes.get(outcome)
+        if existing_probability is not None and not math.isclose(
+            existing_probability,
+            selection.probability,
+            rel_tol=1e-10,
+            abs_tol=1e-12,
+        ):
+            raise ValueError(
+                "Las selecciones del mismo resultado deben tener la misma probabilidad."
+            )
+        outcomes[outcome] = selection.probability
+
+    states_by_group: list[
+        tuple[tuple[str | None, float], ...]
+    ] = []
+    for outcomes in group_outcomes.values():
+        if "hit" in outcomes:
+            probability = outcomes["hit"]
+            states_by_group.append(
+                (("hit", probability), (None, 1 - probability))
+            )
+            continue
+        probability_sum = sum(outcomes.values())
+        if probability_sum > 1 + 1e-12:
+            raise ValueError(
+                "Las probabilidades de resultados del mismo partido no pueden "
+                "sumar más de 100%."
+            )
+        states = [(outcome, probability) for outcome, probability in outcomes.items()]
+        remaining_probability = max(0.0, 1 - probability_sum)
+        if remaining_probability > 1e-12:
+            states.append((None, remaining_probability))
+        states_by_group.append(tuple(states))
+
+    group_keys = tuple(group_outcomes)
+    probabilities_by_winners: dict[tuple[bool, ...], float] = {}
+    for states in itertools.product(*states_by_group):
+        scenario_probability = math.prod(state[1] for state in states)
+        if scenario_probability <= 0:
+            continue
+        outcome_by_group = dict(zip(group_keys, (state[0] for state in states)))
+        winners = tuple(
+            bool(ticket.selections)
+            and all(
+                outcome_by_group[group_for_selection[selection]]
+                == (
+                    selection.outcome
+                    if selection.fixture_source_id is not None
+                    else "hit"
+                )
+                for selection in ticket.selections
+            )
+            for _, ticket in tickets
+        )
+        probabilities_by_winners[winners] = (
+            probabilities_by_winners.get(winners, 0.0) + scenario_probability
         )
 
-    only_safe_hits = _scenario(
-        "Solo acierta el partido base P1",
-        probabilities[0] * (1 - probabilities[1]),
-        safe_ticket.potential_payout,
-        budget,
-    )
-    if len(selections) == 2:
-        return (
-            safe_fails,
-            only_safe_hits,
-            _scenario(
-                "Acierta P1 y P2 (todos)",
-                probabilities[0] * probabilities[1],
-                safe_ticket.potential_payout + medium_ticket.potential_payout,
-                budget,
-            ),
+    scenarios: list[LadderScenario] = []
+    for winners, probability in probabilities_by_winners.items():
+        payout = sum(
+            ticket.potential_payout
+            for won, (_, ticket) in zip(winners, tickets)
+            if won
         )
-
-    all_remaining_hit_probability = math.prod(probabilities[2:])
-    first_two_only = _scenario(
-        "Acierta P1 y P2; falla algún restante",
-        probabilities[0]
-        * probabilities[1]
-        * (1 - all_remaining_hit_probability),
-        safe_ticket.potential_payout + medium_ticket.potential_payout,
-        budget,
-    )
-    all_hit = _scenario(
-        "Acierta todos los partidos",
-        math.prod(probabilities),
-        safe_ticket.potential_payout
-        + medium_ticket.potential_payout
-        + emerging_ticket.potential_payout,
-        budget,
-    )
-    return safe_fails, only_safe_hits, first_two_only, all_hit
+        labels = [
+            f"{name} {'acierta' if won else 'falla'}"
+            if ticket.selections
+            else f"{name} no aplica"
+            for won, (name, ticket) in zip(winners, tickets)
+        ]
+        scenarios.append(
+            _scenario("; ".join(labels), probability, payout, budget)
+        )
+    return tuple(scenarios)
 
 
 def _scenario(

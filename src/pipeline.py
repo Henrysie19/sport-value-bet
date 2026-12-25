@@ -28,7 +28,7 @@ def _format_timestamp(value: object) -> str:
 
 
 def _run_ingest_history() -> None:
-    saved, colombia_reports, openligadb_reports = ingest_history()
+    saved, colombia_reports, openligadb_reports, openfootball_reports = ingest_history()
     print(f"Resultados históricos insertados/actualizados: {saved}")
     for report in colombia_reports:
         print(
@@ -50,6 +50,13 @@ def _run_ingest_history() -> None:
                 "  Excluidos por marcadores finales inconsistentes: "
                 + ", ".join(report.inconsistent_match_ids)
             )
+    for report in openfootball_reports:
+        print(
+            f"{report.competition} {report.season}: "
+            f"{report.imported_matches} resultados importados; "
+            f"{report.unscored_matches} partidos sin resultado; "
+            f"{report.excluded_knockout_results} excluidos por prórroga/penales."
+        )
 
 
 def _run_refresh_fixtures() -> None:

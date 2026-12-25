@@ -35,6 +35,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
+POSTGRES_UPSERT_BATCH_SIZE = 1_000
 
 
 class Base(DeclarativeBase):
@@ -354,18 +355,21 @@ def upsert_historical_matches(
     if matches.empty:
         raise ValueError("No hay resultados históricos para guardar.")
     records = _records(matches)
-    statement = insert(HistoricalMatch).values(records)
-    update_values = {
-        column.name: getattr(statement.excluded, column.name)
-        for column in HistoricalMatch.__table__.columns
-        if column.name not in {"source_id", "imported_at"}
-    }
-    statement = statement.on_conflict_do_update(
-        index_elements=[HistoricalMatch.source_id],
-        set_=update_values,
-    )
     with (engine or get_engine()).begin() as connection:
-        connection.execute(statement)
+        for offset in range(0, len(records), POSTGRES_UPSERT_BATCH_SIZE):
+            statement = insert(HistoricalMatch).values(
+                records[offset : offset + POSTGRES_UPSERT_BATCH_SIZE]
+            )
+            update_values = {
+                column.name: getattr(statement.excluded, column.name)
+                for column in HistoricalMatch.__table__.columns
+                if column.name not in {"source_id", "imported_at"}
+            }
+            statement = statement.on_conflict_do_update(
+                index_elements=[HistoricalMatch.source_id],
+                set_=update_values,
+            )
+            connection.execute(statement)
     return len(records)
 
 
@@ -376,19 +380,59 @@ def upsert_fixtures(
     if fixtures.empty:
         return 0
     records = _records(fixtures)
-    statement = insert(Fixture).values(records)
-    update_values = {
-        column.name: getattr(statement.excluded, column.name)
-        for column in Fixture.__table__.columns
-        if column.name not in {"source_id", "fetched_at"}
-    }
-    statement = statement.on_conflict_do_update(
-        index_elements=[Fixture.source_id],
-        set_=update_values,
-    )
     with (engine or get_engine()).begin() as connection:
-        connection.execute(statement)
+        for offset in range(0, len(records), POSTGRES_UPSERT_BATCH_SIZE):
+            statement = insert(Fixture).values(
+                records[offset : offset + POSTGRES_UPSERT_BATCH_SIZE]
+            )
+            update_values = {
+                column.name: getattr(statement.excluded, column.name)
+                for column in Fixture.__table__.columns
+                if column.name not in {"source_id", "fetched_at"}
+            }
+            statement = statement.on_conflict_do_update(
+                index_elements=[Fixture.source_id],
+                set_=update_values,
+            )
+            connection.execute(statement)
     return len(records)
+
+
+def update_fixture_kickoffs(
+    updates: pd.DataFrame,
+    engine: Engine | None = None,
+) -> int:
+    if updates.empty:
+        return 0
+    required = {"source_id", "commence_time", "local_kickoff"}
+    missing = sorted(required - set(updates.columns))
+    if missing:
+        raise ValueError(f"Faltan columnas de actualización de horario: {missing}.")
+
+    records: list[dict[str, Any]] = []
+    for row in updates.loc[:, list(required)].to_dict(orient="records"):
+        source_id = row["source_id"]
+        if not isinstance(source_id, str) or not source_id.strip():
+            raise ValueError("El source_id para actualizar horario es inválido.")
+        for field in ("commence_time", "local_kickoff"):
+            value = row[field]
+            if not isinstance(value, datetime) or value.tzinfo is None:
+                raise ValueError(f"El horario {field} debe incluir zona horaria.")
+        records.append(row)
+
+    changed = 0
+    with (engine or get_engine()).begin() as connection:
+        for record in records:
+            result = connection.execute(
+                Fixture.__table__.update()
+                .where(Fixture.source_id == record["source_id"])
+                .values(
+                    commence_time=record["commence_time"],
+                    local_kickoff=record["local_kickoff"],
+                )
+            )
+            changed += int(result.rowcount or 0)
+    return changed
 
 
 def read_historical_matches(
@@ -570,6 +614,48 @@ def read_odds_snapshots(engine: Engine | None = None) -> pd.DataFrame:
     statement = select(OddsSnapshot).order_by(OddsSnapshot.retrieved_at.desc())
     with (engine or get_engine()).connect() as connection:
         return pd.read_sql(statement, connection)
+
+
+def update_odds_snapshot_fixture_links(
+    links: pd.DataFrame,
+    engine: Engine | None = None,
+) -> int:
+    if links.empty:
+        return 0
+    required = {"snapshot_id", "source_id"}
+    missing = sorted(required - set(links.columns))
+    if missing:
+        raise ValueError(f"Faltan columnas para vincular cuotas: {missing}.")
+
+    records = []
+    for row in links.itertuples(index=False):
+        snapshot_id = getattr(row, "snapshot_id")
+        source_id = getattr(row, "source_id")
+        if isinstance(snapshot_id, bool) or not isinstance(snapshot_id, (int, float)):
+            raise ValueError("El snapshot_id de cuotas es inválido.")
+        if source_id is not None and (
+            not isinstance(source_id, str) or not source_id.strip()
+        ):
+            raise ValueError("El source_id vinculado a cuotas es inválido.")
+        records.append(
+            {
+                "snapshot_id": int(snapshot_id),
+                "source_id": source_id,
+            }
+        )
+
+    if not records:
+        return 0
+    changed = 0
+    with (engine or get_engine()).begin() as connection:
+        for record in records:
+            result = connection.execute(
+                OddsSnapshot.__table__.update()
+                .where(OddsSnapshot.snapshot_id == record["snapshot_id"])
+                .values(source_id=record["source_id"])
+            )
+            changed += int(result.rowcount or 0)
+    return changed
 
 
 def upsert_match_news(

@@ -51,6 +51,8 @@ from src.workflow import (
     refresh_fixtures,
     refresh_match_news,
     refresh_odds,
+    sync_odds_fixture_links,
+    fixture_is_simulatable,
     refresh_team_venues,
     validate_history,
 )
@@ -61,6 +63,19 @@ st.set_page_config(
     page_icon="⚽",
     layout="wide",
 )
+
+FIXTURE_LEAGUES = {
+    "colombia_primera_a": ("Colombian Liga DIMAYOR", "4497"),
+    "colombia_primera_b": ("Colombian Torneo DIMAYOR", "4951"),
+    "colombia_cup": ("Copa Colombia", "5183"),
+    "england_premier_league": ("English Premier League", None),
+    "france_ligue_1": ("French Ligue 1", None),
+    "italy_serie_a": ("Italian Serie A", None),
+    "usa_mls": ("Major League Soccer", "4346"),
+    "spain_la_liga": ("Spanish La Liga", None),
+    "uefa_champions_league": ("UEFA Champions League", None),
+    "uefa_europa_league": ("UEFA Europa League", None),
+}
 
 
 def _initialize_database() -> bool:
@@ -78,11 +93,42 @@ def _initialize_database() -> bool:
         return False
 
 
-def _refresh_fixtures() -> None:
+def _refresh_fixtures(
+    competition_keys: list[str] | None = None,
+    thesportsdb_league_ids: list[str] | None = None,
+) -> None:
     try:
-        fixtures, saved = refresh_fixtures()
+        fixtures, saved = refresh_fixtures(
+            thesportsdb_league_ids=thesportsdb_league_ids,
+            competition_keys=competition_keys,
+        )
         history = read_historical_matches()
         predictions = predict_upcoming(history, fixtures) if not history.empty else pd.DataFrame()
+        forecast_source_ids = (
+            set(predictions["source_id"])
+            if not predictions.empty
+            else set()
+        )
+        without_forecast = fixtures.loc[
+            ~fixtures["source_id"].isin(forecast_source_ids)
+        ]
+        if without_forecast.empty:
+            forecast_warning = None
+        else:
+            missing_competitions = without_forecast.groupby(
+                "competition", sort=True
+            ).size()
+            forecast_warning = (
+                "Sin probabilidad por falta de al menos 50 resultados históricos "
+                "válidos en la misma competición: "
+                + ", ".join(
+                    f"{competition} ({count} "
+                    f"{'partido' if count == 1 else 'partidos'})"
+                    for competition, count in missing_competitions.items()
+                )
+                + ". Ejecuta `uv run python -m src.pipeline ingest-history` para "
+                "cargar las fuentes históricas disponibles."
+            )
         forecasts_saved = insert_forecasts_once(predictions)
         st.session_state["fixture_refresh_error"] = None
         st.session_state["fixture_refresh_message"] = (
@@ -90,11 +136,7 @@ def _refresh_fixtures() -> None:
             f"{saved} insertados/actualizados; "
             f"{forecasts_saved} pronósticos prepartido nuevos guardados."
         )
-        st.session_state["fixture_forecast_warning"] = (
-            "No hay historial suficiente para generar pronósticos."
-            if history.empty
-            else None
-        )
+        st.session_state["fixture_forecast_warning"] = forecast_warning
     except (DataSourceError, RuntimeError, SQLAlchemyError, ValueError) as exc:
         st.session_state["fixture_refresh_error"] = str(exc)
         st.session_state["fixture_refresh_message"] = None
@@ -174,7 +216,23 @@ def _upcoming_table(
     upcoming["commence_time"] = pd.to_datetime(
         upcoming["commence_time"], errors="coerce", utc=True
     )
-    upcoming = upcoming.loc[upcoming["commence_time"] > now].copy()
+    confirmed = (
+        upcoming["local_kickoff"].notna()
+        if "local_kickoff" in upcoming.columns
+        else pd.Series(True, index=upcoming.index)
+    )
+    upcoming["kickoff_is_confirmed"] = confirmed
+    upcoming = upcoming.loc[
+        upcoming.apply(
+            lambda row: fixture_is_simulatable(
+                row["commence_time"],
+                row.get("local_kickoff"),
+                now,
+                str(row["competition_key"]),
+            ),
+            axis=1,
+        )
+    ].copy()
     if upcoming.empty:
         return upcoming
 
@@ -213,6 +271,13 @@ def _upcoming_table(
     upcoming["kickoff_colombia"] = upcoming["commence_time"].dt.tz_convert(
         "America/Bogota"
     )
+    upcoming["kickoff_display"] = upcoming.apply(
+        lambda row: _format_kickoff_colombia(
+            row["commence_time"],
+            row.get("local_kickoff"),
+        ),
+        axis=1,
+    )
     available = upcoming["predicted_result"].notna()
     if not available.any():
         st.info(
@@ -224,7 +289,25 @@ def _upcoming_table(
             "Algunas competiciones solo tienen historial antiguo (>365 días). "
             "Sus probabilidades deben interpretarse con cautela."
         )
+    if not upcoming["kickoff_is_confirmed"].all():
+        st.warning(
+            "Algunos partidos solo tienen fecha, sin hora confirmada. Se muestran "
+            "como «hora por confirmar» y no se pueden simular durante su día en Bogotá."
+        )
     return upcoming
+
+
+def _format_kickoff_colombia(
+    commence_time: object,
+    local_kickoff: object,
+) -> str:
+    timestamp = pd.Timestamp(commence_time)
+    if pd.isna(local_kickoff):
+        return (
+            f"Fecha de calendario: {timestamp.tz_convert('America/Bogota'):%Y-%m-%d} "
+            "— hora por confirmar"
+        )
+    return f"{timestamp.tz_convert('America/Bogota'):%Y-%m-%d %H:%M}"
 
 
 def _filter_fixtures(fixtures: pd.DataFrame) -> pd.DataFrame:
@@ -286,7 +369,7 @@ def _filter_fixtures(fixtures: pd.DataFrame) -> pd.DataFrame:
 
     labels = {
         row.source_id: (
-            f"{row.commence_time.tz_convert('America/Bogota'):%Y-%m-%d %H:%M} | "
+            f"{_format_kickoff_colombia(row.commence_time, getattr(row, 'local_kickoff', None))} | "
             f"{row.competition} | {row.home_team} vs {row.away_team} "
             f"({row.source_id})"
         )
@@ -316,11 +399,25 @@ def _result_name(home_goals: object, away_goals: object) -> str | None:
 
 
 def _highlight_result_rows(row: pd.Series) -> list[str]:
-    empty_style = [""] * len(row)
+    white_style = ["background-color: #ffffff"] * len(row)
     actual_result = row.get("Resultado real")
     predicted_result = row.get("Resultado estimado")
-    if pd.isna(actual_result) or pd.isna(predicted_result):
-        return empty_style
+    actual_score = row.get("Marcador real")
+    if (
+        pd.isna(actual_result)
+        or not isinstance(actual_result, str)
+        or not actual_result.strip()
+        or pd.isna(actual_score)
+        or not isinstance(actual_score, str)
+        or not actual_score.strip()
+    ):
+        return white_style
+    if (
+        pd.isna(predicted_result)
+        or not isinstance(predicted_result, str)
+        or not predicted_result.strip()
+    ):
+        return white_style
     if actual_result != predicted_result:
         return [f"background-color: #f8d7da"] * len(row)
     exact_score = row.get("Marcador real") == row.get("Marcador predicho")
@@ -334,7 +431,18 @@ def _render_manual_results(
     outcomes: pd.DataFrame,
 ) -> None:
     now = pd.Timestamp(datetime.now(timezone.utc))
-    past = fixtures.loc[fixtures["commence_time"] <= now].copy()
+    kickoff = pd.to_datetime(fixtures["commence_time"], errors="coerce", utc=True)
+    past = fixtures.loc[
+        ~fixtures.apply(
+            lambda row: fixture_is_simulatable(
+                kickoff.loc[row.name],
+                row.get("local_kickoff"),
+                now,
+                str(row["competition_key"]),
+            ),
+            axis=1,
+        )
+    ].copy()
     st.subheader("Marcadores reales y aciertos")
     if past.empty:
         st.info("Aún no hay partidos pasados disponibles para registrar marcadores.")
@@ -350,8 +458,12 @@ def _render_manual_results(
         how="left",
         validate="one_to_one",
     )
-    results["kickoff_colombia"] = results["commence_time"].dt.tz_convert(
-        "America/Bogota"
+    results["kickoff_colombia"] = results.apply(
+        lambda row: _format_kickoff_colombia(
+            row["commence_time"],
+            row.get("local_kickoff"),
+        ),
+        axis=1,
     )
     results["predicted_score"] = results.apply(
         lambda row: (
@@ -494,6 +606,7 @@ def _render_manual_results(
         width="stretch",
     )
     st.caption(
+        "Blanco: partido sin marcador real registrado. "
         "Rojo claro: pronóstico 1X2 incorrecto. Verde claro: acierto 1X2. "
         "Verde intenso: acierto 1X2 y del marcador exacto. "
         "El marcador exacto es una estimación Poisson independiente del clasificador 1X2."
@@ -995,8 +1108,9 @@ def _render_ladder_results(simulation: LadderSimulation) -> None:
     st.dataframe(scenarios, hide_index=True, width="stretch")
     st.caption(
         "Los importes incluyen el retorno de las apuestas ganadoras. La escalera "
-        "presupone independencia entre partidos; no es una recomendación ni garantiza "
-        "recuperar el presupuesto."
+        "trata como excluyentes los resultados 1X2 del mismo partido y supone "
+        "independencia entre partidos; no es una recomendación ni garantiza recuperar "
+        "el presupuesto."
     )
 
 
@@ -1099,7 +1213,17 @@ def _render_betting_simulator(
     upcoming["commence_time"] = pd.to_datetime(
         upcoming["commence_time"], errors="coerce", utc=True
     )
-    upcoming = upcoming.loc[upcoming["commence_time"] > now]
+    upcoming = upcoming.loc[
+        upcoming.apply(
+            lambda row: fixture_is_simulatable(
+                row["commence_time"],
+                row.get("local_kickoff"),
+                now,
+                str(row["competition_key"]),
+            ),
+            axis=1,
+        )
+    ]
     probability_columns = [
         "home_win_probability",
         "draw_probability",
@@ -1124,7 +1248,7 @@ def _render_betting_simulator(
     fixture_labels = {
         row.source_id: (
             f"{row.home_team} vs {row.away_team} — "
-            f"{row.commence_time.tz_convert('America/Bogota'):%Y-%m-%d %H:%M}"
+            f"{_format_kickoff_colombia(row.commence_time, getattr(row, 'local_kickoff', None))}"
         )
         for row in eligible.itertuples(index=False)
     }
@@ -1141,6 +1265,7 @@ def _render_betting_simulator(
     fixture_by_id = eligible.set_index("source_id")
     selected_bets: list[BetSelection] = []
     selected_paper_selections: list[PaperTradingSelection] = []
+    selected_results_by_fixture: dict[str, str] = {}
     missing_prices: list[str] = []
     for source_id in selected_ids:
         fixture = fixture_by_id.loc[source_id]
@@ -1170,6 +1295,7 @@ def _render_betting_simulator(
                 model_probability = float(fixture["away_win_probability"])
             else:
                 model_probability = float(fixture["draw_probability"])
+            selected_results_by_fixture[source_id] = result
             probability_column.metric("P_modelo", f"{model_probability:.2%}")
 
             reference_price, reference_bookmakers = _best_simulator_quote(
@@ -1209,6 +1335,8 @@ def _render_betting_simulator(
                         probability=model_probability,
                         decimal_odds=float(price),
                         label=bet_label,
+                        fixture_source_id=str(source_id),
+                        outcome=result,
                     )
                 )
                 selected_paper_selections.append(
@@ -1322,8 +1450,209 @@ def _render_betting_simulator(
             )
 
     with ladder_tab:
+        best_selection = max(
+            selected_bets,
+            key=lambda selection: selection.probability,
+        )
+        default_shield_fixture = best_selection.fixture_source_id
+        shield_fixture_key = "bet_simulator_shield_fixture"
+        shield_result_key = "bet_simulator_shield_result"
+        if st.session_state.get(shield_fixture_key) not in selected_ids:
+            st.session_state[shield_fixture_key] = default_shield_fixture
+        shield_fixture_id = st.session_state[shield_fixture_key]
+        if (
+            st.session_state.get("_bet_simulator_shield_result_fixture")
+            != shield_fixture_id
+        ):
+            st.session_state[shield_result_key] = selected_results_by_fixture[
+                shield_fixture_id
+            ]
+            st.session_state["_bet_simulator_shield_result_fixture"] = (
+                shield_fixture_id
+            )
+        shield_columns = st.columns([1.5, 1, 1.5])
+        shield_source_id = shield_columns[0].selectbox(
+            "Partido del Escudo",
+            options=selected_ids,
+            format_func=lambda source_id: fixture_labels[source_id],
+            key=shield_fixture_key,
+        )
+        shield_fixture = fixture_by_id.loc[shield_source_id]
+        shield_result_labels = {
+            "1": f"1 - {shield_fixture['home_team']}",
+            "X": "X - Empate",
+            "2": f"2 - {shield_fixture['away_team']}",
+        }
+        shield_result = shield_columns[1].selectbox(
+            "Resultado del Escudo",
+            options=["1", "X", "2"],
+            format_func=shield_result_labels.__getitem__,
+            key=shield_result_key,
+        )
+        shield_probability = {
+            "1": float(shield_fixture["home_win_probability"]),
+            "X": float(shield_fixture["draw_probability"]),
+            "2": float(shield_fixture["away_win_probability"]),
+        }[shield_result]
+        shield_reference_price, shield_reference_bookmakers = (
+            _best_simulator_quote(
+                latest_odds,
+                shield_source_id,
+                shield_result,
+                str(shield_fixture["home_team"]),
+                str(shield_fixture["away_team"]),
+            )
+        )
+        shield_price = shield_columns[2].number_input(
+            "Cuota decimal del Escudo",
+            min_value=1.01,
+            value=shield_reference_price,
+            step=0.01,
+            format="%.2f",
+            placeholder="Ingresa la cuota",
+            key=f"bet_simulator_shield_odds_{shield_source_id}_{shield_result}",
+        )
+        st.caption(
+            "Por defecto se usa la selección principal con mayor probabilidad. "
+            "Puedes cambiar partido y resultado (por ejemplo, elegir el equipo "
+            "contrario). También puedes editar qué selecciones principales llevan "
+            "Motor y Cohete."
+        )
+        if shield_reference_price is None:
+            st.caption("El Escudo no tiene cuota observada; ingresa tu cuota local.")
+        else:
+            st.caption(
+                f"Mejor snapshot del Escudo: {shield_reference_price:.2f} "
+                f"({shield_reference_bookmakers or 'casa no identificada'})"
+            )
+        if shield_price is None:
+            st.warning("Ingresa una cuota decimal para el Escudo antes de calcular.")
+            return
+
+        shield_bet_label = (
+            f"Escudo: {shield_fixture['home_team']} vs "
+            f"{shield_fixture['away_team']} "
+            f"({shield_result_labels[shield_result]})"
+        )
+        shield_selection = BetSelection(
+            probability=shield_probability,
+            decimal_odds=float(shield_price),
+            label=shield_bet_label,
+            fixture_source_id=str(shield_source_id),
+            outcome=shield_result,
+        )
+        shield_paper_selection = PaperTradingSelection(
+            fixture_source_id=str(shield_source_id),
+            match_label=(
+                f"{shield_fixture['home_team']} vs {shield_fixture['away_team']}"
+            ),
+            bet_label=shield_bet_label,
+            kickoff_utc=shield_fixture["commence_time"].to_pydatetime(),
+            selection=shield_result,
+            frozen_odds=float(shield_price),
+            frozen_model_prob=shield_probability,
+        )
+        primary_selections = tuple(
+            sorted(
+                selected_bets,
+                key=lambda selection: selection.probability,
+                reverse=True,
+            )
+        )
+        primary_by_label = {
+            selection.label: selection for selection in primary_selections
+        }
+        primary_labels = list(primary_by_label)
+        single_opposite_shield = len(primary_selections) == 1 and not any(
+            selection.fixture_source_id == shield_selection.fixture_source_id
+            and selection.outcome == shield_selection.outcome
+            for selection in primary_selections
+        )
+        motor_active = len(primary_selections) >= 2 or single_opposite_shield
+        if len(primary_selections) >= 2:
+            default_motor_labels = [
+                selection.label for selection in primary_selections[:2]
+            ]
+        elif single_opposite_shield:
+            default_motor_labels = [
+                selection.label for selection in primary_selections
+            ]
+        else:
+            default_motor_labels = []
+        default_emerging_labels = (
+            primary_labels if len(primary_selections) >= 3 else []
+        )
+        motor_key = "bet_simulator_motor_selections"
+        emerging_key = "bet_simulator_emerging_selections"
+        for key, defaults in (
+            (motor_key, default_motor_labels),
+            (emerging_key, default_emerging_labels),
+        ):
+            current = st.session_state.get(key)
+            if current is None or any(
+                label not in primary_by_label for label in current
+            ):
+                st.session_state[key] = defaults
+        if not motor_active:
+            st.session_state[motor_key] = []
+        if len(primary_selections) < 3:
+            st.session_state[emerging_key] = []
+
+        motor_column, emerging_column = st.columns(2)
+        with motor_column:
+            if motor_active:
+                st.multiselect(
+                    "Apuestas incluidas en Motor",
+                    options=primary_labels,
+                    key=motor_key,
+                )
+                st.caption(
+                    "Por defecto incluye las dos selecciones principales con mayor "
+                    "probabilidad."
+                )
+            else:
+                st.info("Motor no aplica con esta cantidad de partidos.")
+        with emerging_column:
+            if len(primary_selections) >= 3:
+                st.multiselect(
+                    "Apuestas incluidas en Cohete",
+                    options=primary_labels,
+                    key=emerging_key,
+                )
+                st.caption(
+                    "Por defecto incluye todas las selecciones principales."
+                )
+            else:
+                st.info("Cohete no aplica con menos de tres partidos.")
+
+        motor_bets = tuple(
+            primary_by_label[label]
+            for label in st.session_state[motor_key]
+            if label in primary_by_label
+        )
+        emerging_bets = tuple(
+            primary_by_label[label]
+            for label in st.session_state[emerging_key]
+            if label in primary_by_label
+        )
+        if float(budget) > 0 and motor_active and not motor_bets:
+            st.warning("Selecciona al menos una apuesta para Motor.")
+            return
+        if (
+            float(budget) > 0
+            and len(primary_selections) >= 3
+            and not emerging_bets
+        ):
+            st.warning("Selecciona al menos una apuesta para Cohete.")
+            return
         try:
-            ladder = simulate_ladder(selected_bets, float(budget))
+            ladder = simulate_ladder(
+                selected_bets,
+                float(budget),
+                shield_selection=shield_selection,
+                motor_selections=motor_bets,
+                emerging_selections=emerging_bets,
+            )
         except ValueError as exc:
             st.error(f"No se pudo completar la estrategia escalera: {exc}")
         else:
@@ -1342,7 +1671,7 @@ def _render_betting_simulator(
                 try:
                     portfolio_id = freeze_ladder_portfolio(
                         ladder,
-                        selected_paper_selections,
+                        [*selected_paper_selections, shield_paper_selection],
                         notes=notes,
                     )
                 except (SQLAlchemyError, RuntimeError, ValueError) as exc:
@@ -1590,9 +1919,26 @@ def _render_dashboard() -> None:
     if not _initialize_database():
         st.stop()
 
+    st.subheader("Ligas a consultar")
+    selected_additional_leagues = st.multiselect(
+        "Ligas",
+        options=list(FIXTURE_LEAGUES),
+        default=list(FIXTURE_LEAGUES),
+        format_func=lambda competition_key: FIXTURE_LEAGUES[competition_key][0],
+        key="fixture_leagues",
+    )
+    selected_thesportsdb_ids = [
+        FIXTURE_LEAGUES[competition_key][1]
+        for competition_key in selected_additional_leagues
+        if FIXTURE_LEAGUES[competition_key][1] is not None
+    ]
+
     if "fixture_refresh_attempted" not in st.session_state:
         st.session_state["fixture_refresh_attempted"] = True
-        _refresh_fixtures()
+        _refresh_fixtures(
+            selected_additional_leagues,
+            selected_thesportsdb_ids,
+        )
 
     if st.session_state.get("fixture_refresh_message"):
         st.success(st.session_state["fixture_refresh_message"])
@@ -1605,7 +1951,10 @@ def _render_dashboard() -> None:
         st.warning(st.session_state["fixture_forecast_warning"])
 
     if st.button("Actualizar fixtures ahora"):
-        _refresh_fixtures()
+        _refresh_fixtures(
+            selected_additional_leagues,
+            selected_thesportsdb_ids,
+        )
         if st.session_state.get("fixture_refresh_message"):
             st.success(st.session_state["fixture_refresh_message"])
         if st.session_state.get("fixture_refresh_error"):
@@ -1615,6 +1964,7 @@ def _render_dashboard() -> None:
             )
 
     try:
+        sync_odds_fixture_links()
         fixtures = read_fixtures()
         history = read_historical_matches()
         forecasts = read_forecasts()
@@ -1681,7 +2031,7 @@ def _render_dashboard() -> None:
                 "competition": "Competición",
                 "home_team": "Local",
                 "away_team": "Visitante",
-                "kickoff_colombia": "Inicio (Colombia)",
+                "kickoff_display": "Inicio (Colombia)",
                 "predicted_result": "Resultado estimado",
                 "predicted_score": "Marcador predicho",
                 "home_win_probability": "Gana local",

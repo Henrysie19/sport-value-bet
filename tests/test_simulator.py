@@ -136,6 +136,133 @@ class BettingSimulatorTests(unittest.TestCase):
             result.budget,
         )
 
+    def test_ladder_allows_an_opposite_outcome_as_shield(self):
+        result = simulate_ladder(
+            [
+                BetSelection(
+                    probability=0.7,
+                    decimal_odds=2.0,
+                    label="Local",
+                    fixture_source_id="fixture:1",
+                    outcome="1",
+                ),
+                BetSelection(
+                    probability=0.6,
+                    decimal_odds=3.0,
+                    label="Visitante",
+                    fixture_source_id="fixture:2",
+                    outcome="1",
+                ),
+            ],
+            budget=10_000,
+            shield_selection=BetSelection(
+                probability=0.2,
+                decimal_odds=4.0,
+                label="Escudo: empate",
+                fixture_source_id="fixture:1",
+                outcome="X",
+            ),
+        )
+
+        self.assertEqual(result.safe_ticket.selections[0].label, "Escudo: empate")
+        self.assertAlmostEqual(result.safe_ticket.probability, 0.2)
+        scenarios = {scenario.label: scenario.probability for scenario in result.scenarios}
+        self.assertAlmostEqual(
+            scenarios["Escudo acierta; Motor falla; Cohete no aplica"],
+            0.2,
+        )
+        self.assertAlmostEqual(
+            scenarios["Escudo falla; Motor acierta; Cohete no aplica"],
+            0.42,
+        )
+        self.assertAlmostEqual(
+            scenarios["Escudo falla; Motor falla; Cohete no aplica"],
+            0.38,
+        )
+        self.assertAlmostEqual(sum(scenarios.values()), 1)
+
+    def test_single_selection_keeps_the_main_bet_when_shield_is_opposite(self):
+        result = simulate_ladder(
+            [
+                BetSelection(
+                    probability=0.8,
+                    decimal_odds=2.0,
+                    label="Local",
+                    fixture_source_id="fixture:1",
+                    outcome="1",
+                )
+            ],
+            budget=1_000,
+            shield_selection=BetSelection(
+                probability=0.1,
+                decimal_odds=5.0,
+                label="Escudo: visitante",
+                fixture_source_id="fixture:1",
+                outcome="2",
+            ),
+        )
+
+        self.assertAlmostEqual(result.safe_ticket.stake, 200)
+        self.assertAlmostEqual(result.medium_ticket.stake, 800)
+        self.assertEqual(result.medium_ticket.selections[0].label, "Local")
+        self.assertAlmostEqual(
+            sum(scenario.probability for scenario in result.scenarios),
+            1,
+        )
+
+    def test_ladder_allows_custom_motor_and_emerging_selections(self):
+        primary = [
+            BetSelection(probability=0.9, decimal_odds=2.0, label="Partido 1"),
+            BetSelection(probability=0.7, decimal_odds=3.0, label="Partido 2"),
+            BetSelection(probability=0.5, decimal_odds=4.0, label="Partido 3"),
+        ]
+        result = simulate_ladder(
+            primary,
+            budget=10_000,
+            motor_selections=[primary[2]],
+            emerging_selections=[primary[1], primary[2]],
+        )
+
+        self.assertEqual(
+            [selection.label for selection in result.medium_ticket.selections],
+            ["Partido 3"],
+        )
+        self.assertAlmostEqual(result.medium_ticket.probability, 0.5)
+        self.assertEqual(
+            [selection.label for selection in result.emerging_ticket.selections],
+            ["Partido 2", "Partido 3"],
+        )
+        self.assertAlmostEqual(result.emerging_ticket.probability, 0.35)
+        self.assertAlmostEqual(
+            sum(scenario.probability for scenario in result.scenarios),
+            1,
+        )
+
+    def test_ladder_rejects_tier_picks_not_in_primary_selections(self):
+        with self.assertRaisesRegex(ValueError, "solo puede usar"):
+            simulate_ladder(
+                [BetSelection(probability=0.8, decimal_odds=2.0, label="Partido 1")],
+                budget=1_000,
+                motor_selections=[
+                    BetSelection(
+                        probability=0.2,
+                        decimal_odds=5.0,
+                        label="Partido ajeno",
+                    )
+                ],
+            )
+
+    def test_ladder_rejects_empty_active_tier(self):
+        with self.assertRaisesRegex(ValueError, "Motor necesita"):
+            simulate_ladder(
+                [
+                    BetSelection(probability=0.8, decimal_odds=2.0, label="Partido 1"),
+                    BetSelection(probability=0.7, decimal_odds=2.5, label="Partido 2"),
+                ],
+                budget=1_000,
+                motor_selections=[],
+            )
+
     def test_ladder_allows_zero_budget(self):
         result = simulate_ladder(
             [

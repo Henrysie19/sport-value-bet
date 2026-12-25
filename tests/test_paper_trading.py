@@ -65,16 +65,22 @@ class PaperTradingTests(unittest.TestCase):
                 probability=0.9,
                 decimal_odds=2.25,
                 label="Equipo 1 vs Rival 1 (1 - Equipo 1)",
+                fixture_source_id="fixture:1",
+                outcome="1",
             ),
             BetSelection(
                 probability=0.7,
                 decimal_odds=3.5,
                 label="Equipo 2 vs Rival 2 (1 - Equipo 2)",
+                fixture_source_id="fixture:2",
+                outcome="1",
             ),
             BetSelection(
                 probability=0.5,
                 decimal_odds=4.0,
                 label="Equipo 3 vs Rival 3 (1 - Equipo 3)",
+                fixture_source_id="fixture:3",
+                outcome="1",
             ),
         ]
         self.simulation = simulate_ladder(self.selections, budget=10_000)
@@ -168,6 +174,36 @@ class PaperTradingTests(unittest.TestCase):
         )
         self.assertEqual(len(tickets), 3)
 
+    def test_freezes_custom_motor_and_emerging_legs(self):
+        simulation = simulate_ladder(
+            self.selections,
+            budget=10_000,
+            motor_selections=[self.selections[2]],
+            emerging_selections=[self.selections[1], self.selections[2]],
+        )
+        portfolio_id = freeze_ladder_portfolio(
+            simulation,
+            self.frozen_selections,
+            now_utc=self.NOW,
+            engine=self.engine,
+        )
+
+        _, tickets, legs = self._portfolio_and_tickets(portfolio_id)
+        ticket_id_by_tier = dict(zip(tickets["tier_name"], tickets["id"]))
+        motor_fixtures = set(
+            legs.loc[legs["ticket_id"] == ticket_id_by_tier["Mediana (Motor)"]][
+                "fixture_source_id"
+            ]
+        )
+        emerging_fixtures = set(
+            legs.loc[legs["ticket_id"] == ticket_id_by_tier["Emergente (Cohete)"]][
+                "fixture_source_id"
+            ]
+        )
+
+        self.assertEqual(motor_fixtures, {"fixture:3"})
+        self.assertEqual(emerging_fixtures, {"fixture:2", "fixture:3"})
+
     def test_refuses_to_freeze_after_a_fixture_has_started(self):
         with self.engine.begin() as connection:
             connection.execute(
@@ -183,6 +219,50 @@ class PaperTradingTests(unittest.TestCase):
                 connection.execute(select(SimulatedPortfolio.id)).all(),
                 [],
             )
+
+    def test_freezes_and_settles_a_shield_on_the_opposite_outcome(self):
+        shield = BetSelection(
+            probability=0.05,
+            decimal_odds=10.0,
+            label="Escudo: Equipo 1 vs Rival 1 (2 - Rival 1)",
+            fixture_source_id="fixture:1",
+            outcome="2",
+        )
+        simulation = simulate_ladder(
+            self.selections,
+            budget=10_000,
+            shield_selection=shield,
+        )
+        frozen_shield = PaperTradingSelection(
+            fixture_source_id="fixture:1",
+            match_label="Equipo 1 vs Rival 1",
+            bet_label=shield.label,
+            kickoff_utc=self.NOW + timedelta(days=1),
+            selection="2",
+            frozen_odds=10.0,
+            frozen_model_prob=0.05,
+        )
+        portfolio_id = freeze_ladder_portfolio(
+            simulation,
+            [*self.frozen_selections, frozen_shield],
+            now_utc=self.NOW,
+            engine=self.engine,
+        )
+        self._save_results({1: (0, 1), 2: (0, 1), 3: (0, 1)})
+
+        self.assertEqual(self._settle(), 3)
+        _, tickets, legs = self._portfolio_and_tickets(portfolio_id)
+        statuses = dict(zip(tickets["tier_name"], tickets["status"]))
+        self.assertEqual(statuses["Segura (Escudo)"], "WON")
+        self.assertEqual(statuses["Mediana (Motor)"], "LOST")
+        self.assertEqual(statuses["Emergente (Cohete)"], "LOST")
+        shield_leg = legs.loc[
+            (legs["ticket_id"] == tickets.loc[
+                tickets["tier_name"] == "Segura (Escudo)", "id"
+            ].iloc[0])
+            & (legs["fixture_source_id"] == "fixture:1")
+        ].iloc[0]
+        self.assertEqual(shield_leg["selection"], "2")
 
     def test_a_lost_shield_loses_the_entire_ladder(self):
         portfolio_id = self._freeze()
