@@ -11,8 +11,15 @@ import streamlit as st
 from sklearn.metrics import confusion_matrix
 from sqlalchemy.exc import SQLAlchemyError
 
+
+from src.results_sync import (
+    export_pending_results_csv,
+    get_pending_results_df,
+    import_results_from_file,
+    sync_finished_matches_from_apis,
+)
 from src.database import (
-    create_schema,
+        create_schema,
     read_fixtures,
     read_forecasts,
     read_historical_matches,
@@ -444,9 +451,95 @@ def _render_manual_results(
         )
     ].copy()
     st.subheader("Marcadores reales y aciertos")
+
+    engine = get_engine()
+    col_api, col_export = st.columns(2)
+
+    with col_api:
+        if st.button("🔄 Sincronizar resultados desde API (Gratis)", use_container_width=True):
+            with st.spinner("Consultando OpenLigaDB..."):
+                sync_stats = sync_finished_matches_from_apis(engine)
+            st.cache_data.clear()
+            st.success(
+                f"Sincronización completada: {sync_stats['updated']} marcadores actualizados "
+                f"(de {sync_stats['pending']} pendientes) y portafolios liquidados."
+            )
+            st.rerun()
+
+    with col_export:
+        only_bets_flag = bool(st.session_state.get("filter_only_pending_bets_manual", False))
+        csv_bytes = export_pending_results_csv(engine, only_with_bets=only_bets_flag)
+        st.download_button(
+            label="⬇️ Descargar plantilla de pendientes (CSV)",
+            data=csv_bytes,
+            file_name="partidos_pendientes_resultados.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+
+    uploaded_results = st.file_uploader(
+        "📥 Subir archivo con marcadores reales (CSV o Excel .xlsx)",
+        type=["csv", "xlsx"],
+        help="Descarga la plantilla de pendientes, completa las columnas home_goals y away_goals y súbela aquí.",
+    )
+
+    if uploaded_results is not None:
+        if st.button("✅ Procesar archivo y liquidar Paper Trading", type="primary"):
+            try:
+                summary = import_results_from_file(
+                    engine,
+                    uploaded_results.getvalue(),
+                    uploaded_results.name,
+                )
+                st.cache_data.clear()
+                st.success(
+                    f"Archivo procesado: {summary['updated_in_db']} partidos actualizados en BD "
+                    f"y portafolios de Paper Trading recalculados."
+                )
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Error al procesar el archivo: {exc}")
+
+    st.divider()
+
+    if not past.empty:
+        cutoff_utc = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=150)
+        past = past[pd.to_datetime(past["commence_time"], utc=True, errors="coerce") <= cutoff_utc].copy()
+
+    col_f1, col_f2 = st.columns(2)
+    with col_f1:
+        only_pending_bets = st.checkbox(
+            "Mostrar solo partidos con apuestas pendientes de liquidar",
+            value=False,
+            key="filter_only_pending_bets_manual",
+        )
+    with col_f2:
+        only_missing_scores = st.checkbox(
+            "Mostrar solo partidos sin marcador guardado",
+            value=True,
+            key="filter_only_missing_scores_manual",
+        )
+
+    if only_pending_bets and not past.empty:
+        pending_ids = set(
+            get_pending_results_df(engine, only_with_bets=True)["source_id"].astype(str).tolist()
+        )
+        past = past[past["source_id"].astype(str).isin(pending_ids)].copy()
+
+    if only_missing_scores and not past.empty and not outcomes.empty:
+        saved_ids = set(
+            outcomes.dropna(subset=["actual_home_goals", "actual_away_goals"])["source_id"]
+            .astype(str)
+            .tolist()
+        )
+        past = past[~past["source_id"].astype(str).isin(saved_ids)].copy()
+
     if past.empty:
-        st.info("Aún no hay partidos pasados disponibles para registrar marcadores.")
+        st.info("No hay partidos pendientes con los filtros seleccionados.")
         return
+
+
 
     predictions = forecasts.drop(
         columns=["updated_at", "model_generated_at"], errors="ignore"
