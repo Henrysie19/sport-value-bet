@@ -26,6 +26,8 @@ jobs:
         run: uv sync
 
       - name: Ejecutar pytest
+        env:
+          DATABASE_URL: "postgresql+psycopg://test_user:test_pass@localhost:5432/test_db"
         run: uv run pytest
 
   daily-results-sync:
