@@ -1,3 +1,4 @@
+from src.news import analizar_riesgo_noticias
 """Dashboard Streamlit de fixtures y backtesting 1X2."""
 
 from __future__ import annotations
