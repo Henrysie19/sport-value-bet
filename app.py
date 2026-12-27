@@ -2035,6 +2035,9 @@ def _render_news_panel(fixtures: pd.DataFrame) -> None:
 
 
 def _render_dashboard() -> None:
+    fixtures = pd.DataFrame()
+    forecasts = pd.DataFrame()
+    venues = pd.DataFrame()
     st.title("Sport Value Bet")
     st.caption(
         "Predicciones 1X2 experimentales basadas en resultados previos. "
@@ -2277,4 +2280,5 @@ def _render_dashboard() -> None:
         st.warning(f"Backtest omitido para {competition}: {reason}")
 
 
-_render_dashboard()
+if __name__ == "__main__":
+    _render_dashboard()
