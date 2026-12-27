@@ -12,6 +12,7 @@ from sklearn.metrics import confusion_matrix
 from sqlalchemy.exc import SQLAlchemyError
 
 
+
 from src.results_sync import (
     export_pending_results_csv,
     get_pending_results_df,
@@ -196,6 +197,30 @@ def _refresh_odds(sport_key: str, region: str) -> None:
         st.session_state["odds_refresh_error"] = str(exc)
         st.session_state["odds_refresh_summary"] = None
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_news_risk(texto_noticias: str) -> dict[str, str]:
+    return analizar_riesgo_noticias(texto_noticias)
+
+
+def _render_news_risk_badge(articles: pd.DataFrame) -> None:
+    """Renderiza el badge de riesgo deportivo de Gemini a partir del DataFrame de noticias."""
+    if articles.empty:
+        return
+
+    lineas = [
+        f"- {row.get('title', '')}: {row.get('description') or ''}"
+        for _, row in articles.iterrows()
+    ]
+    riesgo = _cached_news_risk("\n".join(lineas))
+    alerta = riesgo.get("alerta", "NINGUNA")
+    resumen = riesgo.get("resumen", "Sin novedades")
+
+    if alerta == "ALTA":
+        st.error(f"🚨 **Alerta de Noticias (Gemini): ALTA** — {resumen}")
+    elif alerta == "MEDIA":
+        st.warning(f"⚠️ **Alerta de Noticias (Gemini): MEDIA** — {resumen}")
+    else:
+        st.success(f"🟢 **Alerta de Noticias (Gemini): NINGUNA** — {resumen}")
 
 def _refresh_news(source_id: str) -> None:
     try:
@@ -1953,6 +1978,12 @@ def _render_news_panel(fixtures: pd.DataFrame) -> None:
                 "en el .env local y usa «Buscar noticias del partido»."
             )
             return
+
+        _render_news_risk_badge(articles)
+
+        articles["published_colombia"] = pd.to_datetime(
+            articles["published_at"], errors="coerce", utc=True
+        ).dt.tz_convert("America/Bogota")
 
         articles["published_colombia"] = pd.to_datetime(
             articles["published_at"], errors="coerce", utc=True

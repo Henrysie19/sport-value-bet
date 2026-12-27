@@ -1,0 +1,54 @@
+name: CI y Sincronización Diaria Sport Value Bet
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # 12:00 UTC equivale a las 7:00 AM hora Colombia (UTC-5)
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+
+jobs:
+  test-suite:
+    name: Ejecutar pruebas unitarias (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Configurar Python e instalar dependencias
+        run: uv sync
+
+      - name: Ejecutar pytest
+        run: uv run pytest
+
+  daily-results-sync:
+    name: Liquidación diaria de resultados (Supabase)
+    runs-on: ubuntu-latest
+    needs: test-suite
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Configurar Python e instalar dependencias
+        run: uv sync
+
+      - name: Sincronizar marcadores y liquidar paper trading
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          GNEWS_API_KEY: ${{ secrets.GNEWS_API_KEY }}
+        run: uv run python -m src.results_sync

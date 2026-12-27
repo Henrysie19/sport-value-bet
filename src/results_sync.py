@@ -236,3 +236,23 @@ def import_results_from_file(engine: Engine, file_bytes: bytes, filename: str) -
         "valid_scores": len(to_save),
         "updated_in_db": updated,
     }
+
+
+def run_daily_sync() -> dict[str, int]:
+    """Punto de entrada CLI/GitHub Actions para sincronizar marcadores y liquidar apuestas."""
+    from dotenv import load_dotenv
+    from src.database import create_schema, get_engine
+
+    load_dotenv()
+    engine = get_engine()
+    create_schema(engine)
+    stats = sync_finished_matches_from_apis(engine)
+    print(
+        f"[results_sync] Partidos pendientes evaluados: {stats['pending']} | "
+        f"Marcadores actualizados y liquidados: {stats['updated']}"
+    )
+    return stats
+
+
+if __name__ == "__main__":
+    run_daily_sync()

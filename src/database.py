@@ -276,19 +276,41 @@ class SimulatedPortfolioBenchmark(Base):
     )
 
 
+def _normalize_postgres_url(raw_url: str) -> str:
+    """Normaliza URIs de Supabase/Postgres al dialecto postgresql+psycopg."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+psycopg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
 @lru_cache(maxsize=1)
 def get_engine() -> Engine:
-    database_url = os.getenv("SPORTS_DATABASE_URL")
+    database_url = os.getenv("DATABASE_URL") or os.getenv("SPORTS_DATABASE_URL")
     if database_url:
-        return create_engine(database_url, pool_pre_ping=True)
+        normalized_url = _normalize_postgres_url(database_url)
+        is_local = "127.0.0.1" in normalized_url or "localhost" in normalized_url
+        connect_args: dict[str, Any] = {}
+        if not is_local:
+            # Supabase exige SSL y el Transaction Pooler (puerto 6543) requiere desactivar prepared statements
+            if "sslmode=" not in normalized_url:
+                connect_args["sslmode"] = "require"
+            connect_args["prepare_threshold"] = None
+        return create_engine(
+            normalized_url,
+            pool_pre_ping=True,
+            connect_args=connect_args,
+        )
 
     username = os.getenv("SPORTS_POSTGRES_USER")
     password = os.getenv("SPORTS_POSTGRES_PASSWORD")
     database = os.getenv("SPORTS_POSTGRES_DB")
     if not username or not password or not database:
         raise RuntimeError(
-            "Falta la configuración PostgreSQL. Define SPORTS_POSTGRES_USER, "
-            "SPORTS_POSTGRES_PASSWORD y SPORTS_POSTGRES_DB en el .env local."
+            "Falta la configuración PostgreSQL. Define DATABASE_URL (Supabase) "
+            "o SPORTS_POSTGRES_USER, SPORTS_POSTGRES_PASSWORD y SPORTS_POSTGRES_DB en el .env local."
         )
     url = URL.create(
         "postgresql+psycopg",
@@ -299,6 +321,7 @@ def get_engine() -> Engine:
         database=database,
     )
     return create_engine(url, pool_pre_ping=True)
+
 
 
 def create_schema(engine: Engine | None = None) -> None:

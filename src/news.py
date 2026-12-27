@@ -1,7 +1,8 @@
-"""Cliente de búsqueda de noticias GNews, sin descargar artículos completos."""
+"""Cliente de búsqueda de noticias GNews y análisis de riesgo con Gemini."""
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
 from pathlib import Path
@@ -10,6 +11,8 @@ from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
 
 GNEWS_SEARCH_URL = "https://gnews.io/api/v4/search"
@@ -19,6 +22,10 @@ DEFAULT_TIMEOUT = 15.0
 MAX_ARTICLES = 10
 MAX_QUERY_LENGTH = 200
 MAX_DESCRIPTION_LENGTH = 250
+
+GEMINI_MODEL = "gemini-2.5-flash"
+VALID_ALERT_LEVELS = {"ALTA", "MEDIA", "NINGUNA"}
+DEFAULT_NEWS_RISK = {"alerta": "NINGUNA", "resumen": "Sin novedades"}
 
 
 class GNewsError(RuntimeError):
@@ -139,3 +146,59 @@ def fetch_match_news(
             }
         )
     return articles[:MAX_ARTICLES], query
+
+
+def _truncate_words(text: str, max_words: int = 20) -> str:
+    words = text.strip().split()
+    if not words:
+        return DEFAULT_NEWS_RISK["resumen"]
+    return " ".join(words[:max_words])
+
+
+def analizar_riesgo_noticias(texto_noticias: str) -> dict[str, str]:
+    """Evalúa titulares/descripciones con Gemini y devuelve alerta y resumen corto."""
+    if not isinstance(texto_noticias, str) or not texto_noticias.strip():
+        return dict(DEFAULT_NEWS_RISK)
+
+    load_dotenv(dotenv_path=ENV_FILE)
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or api_key == "add_your_gemini_key_here":
+        return dict(DEFAULT_NEWS_RISK)
+
+    prompt = (
+        "Analiza las siguientes noticias previas a un partido de fútbol y evalúa "
+        "el riesgo deportivo para una apuesta (lesiones de titulares, sanciones, "
+        "rotación masiva o bajas confirmadas). "
+        'Devuelve estrictamente un objeto JSON con las llaves "alerta" y "resumen". '
+        'El valor de "alerta" debe ser exactamente "ALTA", "MEDIA" o "NINGUNA". '
+        'El valor de "resumen" debe ser un texto en español de máximo 20 palabras.\n\n'
+        f"Noticias:\n{texto_noticias.strip()[:4000]}"
+    )
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        raw_text = (response.text or "").strip()
+        if not raw_text:
+            return dict(DEFAULT_NEWS_RISK)
+
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, dict):
+            return dict(DEFAULT_NEWS_RISK)
+
+        alerta = str(parsed.get("alerta", "")).strip().upper()
+        if alerta not in VALID_ALERT_LEVELS:
+            alerta = "NINGUNA"
+
+        resumen_raw = str(parsed.get("resumen", "")).strip()
+        resumen = _truncate_words(resumen_raw, max_words=20)
+        return {"alerta": alerta, "resumen": resumen}
+    except Exception:
+        return dict(DEFAULT_NEWS_RISK)

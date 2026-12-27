@@ -1,9 +1,14 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 
-from src.news import GNewsError, fetch_match_news
+from src.news import (
+    DEFAULT_NEWS_RISK,
+    GNewsError,
+    analizar_riesgo_noticias,
+    fetch_match_news,
+)
 
 
 class GNewsResponse:
@@ -66,6 +71,42 @@ class GNewsClientTests(unittest.TestCase):
         self.assertNotIn("test-secret", str(context.exception))
         get.assert_called_once()
         _api_key.assert_called_once()
+
+
+class GeminiNewsRiskTests(unittest.TestCase):
+    def test_returns_default_on_empty_text(self):
+        self.assertEqual(analizar_riesgo_noticias("   "), DEFAULT_NEWS_RISK)
+
+    @patch("src.news.os.getenv", return_value="")
+    def test_returns_default_when_api_key_missing(self, _getenv):
+        self.assertEqual(
+            analizar_riesgo_noticias("Delantero titular lesionado antes del clásico"),
+            DEFAULT_NEWS_RISK,
+        )
+
+    @patch("src.news.genai.Client")
+    @patch("src.news.os.getenv", return_value="fake-gemini-key")
+    def test_parses_valid_json_and_caps_summary_to_20_words(self, _getenv, mock_client_cls):
+        mock_response = MagicMock()
+        mock_response.text = (
+            '{"alerta": "alta", "resumen": "'
+            + " ".join(f"palabra{i}" for i in range(25))
+            + '"}'
+        )
+        mock_client_cls.return_value.models.generate_content.return_value = mock_response
+
+        result = analizar_riesgo_noticias("Tres titulares lesionados en el equipo local.")
+        self.assertEqual(result["alerta"], "ALTA")
+        self.assertEqual(len(result["resumen"].split()), 20)
+
+    @patch("src.news.genai.Client")
+    @patch("src.news.os.getenv", return_value="fake-gemini-key")
+    def test_returns_default_on_api_exception(self, _getenv, mock_client_cls):
+        mock_client_cls.return_value.models.generate_content.side_effect = RuntimeError("429 Quota")
+        self.assertEqual(
+            analizar_riesgo_noticias("Noticia cualquiera"),
+            DEFAULT_NEWS_RISK,
+        )
 
 
 if __name__ == "__main__":

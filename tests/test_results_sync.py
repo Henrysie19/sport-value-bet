@@ -8,8 +8,8 @@ from src.results_sync import import_results_from_file, sync_finished_matches_fro
 
 class TestResultsSync(unittest.TestCase):
     @patch("src.results_sync._persist_scores_and_settle")
-    @patch("src.results_sync.fetch_thesportsdb_event_score")
-    @patch("src.results_sync.fetch_openfootball_season_scores")
+    @patch("src.results_sync.fetch_thesportsdb_history")
+    @patch("src.results_sync.fetch_openfootball_history")
     @patch("src.results_sync.get_pending_results_df")
     def test_sync_finished_matches_from_apis_updates_and_settles(
         self,
@@ -27,10 +27,15 @@ class TestResultsSync(unittest.TestCase):
                 {"source_id": sid_tsdb},
             ]
         )
-        mock_fetch_of.return_value = [
-            {"source_id": sid_of, "actual_home_goals": 2, "actual_away_goals": 1},
-        ]
-        mock_fetch_tsdb.return_value = (1, 1)
+        mock_fetch_of.return_value = (
+            pd.DataFrame(
+                [{"source_id": sid_of, "home_goals": 2, "away_goals": 1}]
+            ),
+            [],
+        )
+        mock_fetch_tsdb.return_value = pd.DataFrame(
+            [{"source_id": sid_tsdb, "home_goals": 1, "away_goals": 1}]
+        )
         mock_persist.return_value = 2
         mock_engine = MagicMock()
 
@@ -39,6 +44,8 @@ class TestResultsSync(unittest.TestCase):
         self.assertEqual(stats["pending"], 2)
         self.assertEqual(stats["updated"], 2)
         mock_persist.assert_called_once()
+        saved_rows = mock_persist.call_args.args[1]
+        self.assertEqual(len(saved_rows), 2)
 
     @patch("src.results_sync._persist_scores_and_settle")
     def test_import_results_from_csv_with_semicolon(self, mock_persist: MagicMock) -> None:
