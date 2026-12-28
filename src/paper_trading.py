@@ -15,11 +15,21 @@ from sqlalchemy.engine import Connection, Engine
 from .database import (
     Fixture,
     MatchOutcome,
+    OddsSnapshot,
     SimulatedPortfolio,
     SimulatedPortfolioBenchmark,
     SimulatedTicket,
     SimulatedTicketLeg,
+    StrategyRiskState,
     get_engine,
+)
+from .risk_management import (
+    CircuitBreakerStatus,
+    StatisticalSignificanceReport,
+    calculate_clv,
+    calculate_expected_value,
+    evaluate_circuit_breaker,
+    evaluate_statistical_significance,
 )
 from .simulator import LadderSimulation
 
@@ -42,6 +52,8 @@ class PaperTradingSelection:
     selection: str
     frozen_odds: float
     frozen_model_prob: float
+    market_no_vig_prob: float | None = None
+    frozen_ev_pct: float | None = None
 
 
 def freeze_ladder_portfolio(
@@ -116,6 +128,28 @@ def freeze_ladder_portfolio(
                 + "."
             )
 
+        risk_row = conn.execute(
+            select(StrategyRiskState.is_paused, StrategyRiskState.pause_reason)
+            .where(StrategyRiskState.id == 1)
+        ).first()
+        if risk_row is not None and bool(risk_row[0]):
+            reason = risk_row[1] or "Circuit breaker activo."
+            raise ValueError(
+                f"Estrategia pausada por gestión de riesgo: {reason} Reactívala manualmente en el panel de riesgo."
+            )
+
+        tickets = (
+            simulation.safe_ticket,
+            simulation.medium_ticket,
+            simulation.emerging_ticket,
+        )
+        weighted_ev = Decimal("0")
+        if total_stake > 0:
+            for ticket, stake in zip(tickets, ticket_stakes):
+                if stake > 0 and ticket.selections:
+                    ev_ticket = Decimal(str(ticket.probability)) * Decimal(str(ticket.combined_odds)) - Decimal("1")
+                    weighted_ev += (stake / total_stake) * ev_ticket
+
         portfolio_id = conn.execute(
             insert(SimulatedPortfolio)
             .values(
@@ -124,15 +158,13 @@ def freeze_ladder_portfolio(
                 total_stake_cop=total_stake,
                 status="PENDING",
                 notes=normalized_notes,
+                expected_ev_pct=weighted_ev.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP),
+                kelly_suggested_stake_cop=total_stake,
+                strategy_paused=False,
             )
             .returning(SimulatedPortfolio.id)
         ).scalar_one()
 
-        tickets = (
-            simulation.safe_ticket,
-            simulation.medium_ticket,
-            simulation.emerging_ticket,
-        )
         for tier_name, ticket, stake in zip(TIER_NAMES, tickets, ticket_stakes):
             ticket_selections = [
                 prepared_by_bet_label[selection.label]
@@ -175,6 +207,22 @@ def freeze_ladder_portfolio(
                                 selection.frozen_model_prob,
                                 "La probabilidad congelada",
                             ),
+                            "market_no_vig_prob": (
+                                _as_decimal(selection.market_no_vig_prob, "Probabilidad justa mercado")
+                                if selection.market_no_vig_prob is not None
+                                else None
+                            ),
+                            "frozen_ev_pct": (
+                                _as_decimal(selection.frozen_ev_pct, "EV congelado")
+                                if selection.frozen_ev_pct is not None
+                                else _as_decimal(
+                                    calculate_expected_value(
+                                        float(selection.frozen_model_prob),
+                                        float(selection.frozen_odds),
+                                    ),
+                                    "EV calculado",
+                                )
+                            ),
                             "leg_status": "PENDING",
                         }
                         for selection in ticket_selections
@@ -202,6 +250,7 @@ def settle_pending_portfolios(conn: Connection) -> int:
                 SimulatedTicketLeg.id,
                 SimulatedTicketLeg.fixture_source_id,
                 SimulatedTicketLeg.selection,
+                SimulatedTicketLeg.frozen_odds,
             )
             .where(SimulatedTicketLeg.ticket_id == ticket_id)
             .with_for_update()
@@ -226,17 +275,65 @@ def settle_pending_portfolios(conn: Connection) -> int:
         }
         has_loss = False
         all_resolved = True
-        for leg_id, fixture_source_id, selection in legs:
+        fixture_ids_set = {leg.fixture_source_id for leg in legs}
+        snap_rows = conn.execute(
+            select(
+                OddsSnapshot.source_id,
+                OddsSnapshot.home_team,
+                OddsSnapshot.away_team,
+                OddsSnapshot.outcome,
+                OddsSnapshot.decimal_odds,
+                OddsSnapshot.commence_time,
+                OddsSnapshot.retrieved_at,
+            )
+            .where(
+                OddsSnapshot.source_id.in_(fixture_ids_set),
+                OddsSnapshot.market == "h2h",
+            )
+            .order_by(OddsSnapshot.retrieved_at.desc())
+        ).all()
+        closing_by_fixture: dict[str, dict[str, float]] = {}
+        for sid, h_team, a_team, outcome, d_odds, c_time, r_time in snap_rows:
+            if sid is None or d_odds is None:
+                continue
+            if c_time is not None and r_time is not None:
+                if _database_datetime_to_utc(r_time) > _database_datetime_to_utc(c_time):
+                    continue
+            code = None
+            if outcome == h_team or outcome == "1":
+                code = "1"
+            elif outcome == a_team or outcome == "2":
+                code = "2"
+            elif str(outcome).strip().lower() in {"draw", "empate", "x"}:
+                code = "X"
+            if code is None:
+                continue
+            bucket = closing_by_fixture.setdefault(sid, {})
+            if code not in bucket:
+                bucket[code] = float(d_odds)
+
+        for leg_id, fixture_source_id, selection, frozen_odds in legs:
             actual_result = result_by_fixture.get(fixture_source_id)
             if actual_result is None:
                 all_resolved = False
                 continue
             leg_status = "WON" if actual_result == selection else "LOST"
             has_loss = has_loss or leg_status == "LOST"
+            closing_val = closing_by_fixture.get(fixture_source_id, {}).get(selection)
+            closing_dec = None
+            clv_dec = None
+            if closing_val is not None and float(closing_val) > 1.0:
+                closing_dec = _as_decimal(closing_val, "Cuota de cierre").quantize(_FOUR_DECIMALS, rounding=ROUND_HALF_UP)
+                clv_float = calculate_clv(float(frozen_odds), float(closing_val))
+                clv_dec = _as_decimal(clv_float, "CLV").quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
             conn.execute(
                 update(SimulatedTicketLeg)
                 .where(SimulatedTicketLeg.id == leg_id)
-                .values(leg_status=leg_status)
+                .values(
+                    leg_status=leg_status,
+                    closing_odds=closing_dec,
+                    clv_pct=clv_dec,
+                )
             )
 
         if has_loss:
@@ -406,6 +503,8 @@ def settle_pending_portfolios(conn: Connection) -> int:
                 calculated_at=now,
             )
         )
+    if settled_tickets > 0:
+        _sync_strategy_risk_state(conn, now)
     return settled_tickets
 
 
@@ -735,3 +834,262 @@ def _counterfactual_returns(
         else Decimal("0")
     )
     return singles_return, parlay_return
+
+def _sync_strategy_risk_state(conn: Connection, now: datetime) -> None:
+    """Actualiza pico de banca, racha negativa y activa Circuit Breaker si aplica."""
+    risk_row = conn.execute(
+        select(
+            StrategyRiskState.is_paused,
+            StrategyRiskState.peak_bankroll_cop,
+            StrategyRiskState.consecutive_losing_days,
+            StrategyRiskState.updated_at,
+        ).where(StrategyRiskState.id == 1)
+    ).first()
+    if risk_row is None:
+        return
+
+    already_paused = bool(risk_row[0])
+    peak_bankroll = _as_decimal(risk_row[1], "Pico de banca")
+    reset_anchor = risk_row[3]
+
+    settled_query = (
+        select(
+            SimulatedPortfolio.net_profit_cop,
+            SimulatedPortfolio.total_stake_cop,
+            SimulatedPortfolio.expected_ev_pct,
+            SimulatedPortfolio.settled_at,
+        )
+        .where(SimulatedPortfolio.status == "SETTLED")
+        .order_by(SimulatedPortfolio.settled_at, SimulatedPortfolio.id)
+    )
+    all_settled_rows = conn.execute(settled_query).all()
+    if reset_anchor is not None and not already_paused:
+        anchor_utc = _database_datetime_to_utc(reset_anchor)
+        settled_rows = [
+            (np, st, ev)
+            for np, st, ev, settled_at in all_settled_rows
+            if settled_at is not None and _database_datetime_to_utc(settled_at) > anchor_utc
+        ]
+    else:
+        settled_rows = [(np, st, ev) for np, st, ev, _ in all_settled_rows]
+
+    total_hist_profit = sum((_as_decimal(np or 0, "Utilidad") for np, _, _, _ in all_settled_rows), Decimal("0"))
+    current_total_bankroll = Decimal("200000") + total_hist_profit
+    base_bankroll = current_total_bankroll - sum((_as_decimal(np or 0, "Utilidad") for np, _, _ in settled_rows), Decimal("0"))
+    running_bankroll = base_bankroll
+    streak = 0
+    total_staked = Decimal("0")
+    total_profit = Decimal("0")
+    weighted_ev_sum = Decimal("0")
+
+    for net_profit, stake, exp_ev in settled_rows:
+        profit_dec = _as_decimal(net_profit or 0, "Utilidad")
+        stake_dec = _as_decimal(stake or 0, "Stake")
+        running_bankroll += profit_dec
+        if running_bankroll > peak_bankroll:
+            peak_bankroll = running_bankroll
+        streak = (streak + 1) if profit_dec < 0 else 0
+        total_staked += stake_dec
+        total_profit += profit_dec
+        if exp_ev is not None:
+            weighted_ev_sum += stake_dec * _as_decimal(exp_ev, "EV esperado")
+
+    settled_legs_rows = conn.execute(
+        select(SimulatedTicketLeg.id).where(
+            SimulatedTicketLeg.leg_status.in_(("WON", "LOST"))
+        )
+    ).all()
+    settled_legs_count = len(settled_legs_rows)
+    realized_roi = float(total_profit / total_staked) if total_staked > 0 else 0.0
+    expected_ev = float(weighted_ev_sum / total_staked) if total_staked > 0 else 0.0
+
+    cb = evaluate_circuit_breaker(
+        current_bankroll_cop=running_bankroll,
+        peak_bankroll_cop=peak_bankroll,
+        consecutive_losing_days=streak,
+        settled_bets_count=settled_legs_count,
+        realized_roi_pct=realized_roi,
+        expected_ev_pct=expected_ev,
+    )
+
+    values: dict[str, object] = {
+        "peak_bankroll_cop": peak_bankroll.quantize(_CENT, rounding=ROUND_HALF_UP),
+        "consecutive_losing_days": streak,
+        "updated_at": now,
+    }
+    if cb.is_paused and not already_paused:
+        values["is_paused"] = True
+        values["pause_reason"] = cb.pause_reason
+        values["paused_at"] = now
+
+    conn.execute(
+        update(StrategyRiskState)
+        .where(StrategyRiskState.id == 1)
+        .values(**values)
+    )
+
+
+def get_strategy_risk_status(
+    starting_bankroll: float | Decimal = Decimal("200000"),
+    engine: Engine | None = None,
+) -> dict[str, object]:
+    """Devuelve el estado consolidado del Circuit Breaker y salud de banca."""
+    portfolios, _, legs, _ = read_paper_trading_records(engine)
+    current_bankroll = calculate_current_bankroll(portfolios, starting_bankroll)
+    peak_bankroll = _as_decimal(starting_bankroll, "Banca inicial")
+    streak = 0
+    db_paused = False
+    db_reason: str | None = None
+
+    with (engine or get_engine()).connect() as conn:
+        reset_anchor = None
+        row = conn.execute(
+            select(
+                StrategyRiskState.is_paused,
+                StrategyRiskState.pause_reason,
+                StrategyRiskState.peak_bankroll_cop,
+                StrategyRiskState.consecutive_losing_days,
+                StrategyRiskState.updated_at,
+            ).where(StrategyRiskState.id == 1)
+        ).first()
+        if row is not None:
+            db_paused = bool(row[0])
+            db_reason = row[1]
+            db_peak = _as_decimal(row[2], "Pico de banca")
+            peak_bankroll = db_peak if db_peak > 0 else peak_bankroll
+            streak = int(row[3] or 0)
+            reset_anchor = row[4]
+
+    if current_bankroll > peak_bankroll:
+        peak_bankroll = current_bankroll
+
+    settled_p = portfolios.loc[portfolios["status"] == "SETTLED"].copy() if not portfolios.empty else pd.DataFrame()
+    settled_legs = legs.loc[legs["leg_status"].isin(["WON", "LOST"])].copy() if not legs.empty else pd.DataFrame()
+    if reset_anchor is not None and not db_paused and not settled_p.empty and "settled_at" in settled_p:
+        anchor_ts = pd.Timestamp(_database_datetime_to_utc(reset_anchor))
+        settled_p = settled_p.loc[pd.to_datetime(settled_p["settled_at"], utc=True, errors="coerce") > anchor_ts]
+        if not settled_legs.empty and "ticket_id" in settled_legs:
+            valid_p_ids = set(settled_p["id"].tolist()) if "id" in settled_p else set()
+            if "portfolio_id" in settled_legs:
+                settled_legs = settled_legs.loc[settled_legs["portfolio_id"].isin(valid_p_ids)]
+            elif settled_p.empty:
+                settled_legs = settled_legs.iloc[0:0]
+
+    total_staked = sum((_as_decimal(v, "Stake") for v in settled_p.get("total_stake_cop", [])), Decimal("0"))
+    total_profit = sum((_as_decimal(v, "Utilidad") for v in settled_p.get("net_profit_cop", []).dropna()), Decimal("0"))
+    realized_roi = float(total_profit / total_staked) if total_staked > 0 else 0.0
+
+    exp_ev_series = settled_p["expected_ev_pct"].dropna() if "expected_ev_pct" in settled_p else pd.Series(dtype=float)
+    expected_ev = float(exp_ev_series.astype(float).mean()) if not exp_ev_series.empty else 0.0
+
+    cb = evaluate_circuit_breaker(
+        current_bankroll_cop=current_bankroll,
+        peak_bankroll_cop=peak_bankroll,
+        consecutive_losing_days=streak,
+        settled_bets_count=len(settled_legs),
+        realized_roi_pct=realized_roi,
+        expected_ev_pct=expected_ev,
+    )
+    return {
+        "is_paused": db_paused or cb.is_paused,
+        "pause_reason": db_reason or cb.pause_reason,
+        "warning_reason": cb.warning_reason,
+        "drawdown_pct": cb.drawdown_pct,
+        "stake_multiplier": 0.0 if (db_paused or cb.is_paused) else cb.stake_multiplier,
+        "current_bankroll_cop": float(current_bankroll),
+        "peak_bankroll_cop": float(peak_bankroll),
+        "consecutive_losing_days": streak,
+        "settled_journeys": len(settled_p),
+    }
+
+
+def reset_circuit_breaker(
+    starting_bankroll: float | Decimal = Decimal("200000"),
+    engine: Engine | None = None,
+) -> None:
+    """Reactiva manualmente la estrategia tras revisar una pausa del Circuit Breaker."""
+    target_engine = engine or get_engine()
+    portfolios, _, _, _ = read_paper_trading_records(target_engine)
+    current_bankroll = calculate_current_bankroll(portfolios, starting_bankroll)
+    now = datetime.now(timezone.utc)
+    with target_engine.begin() as conn:
+        conn.execute(
+            update(StrategyRiskState)
+            .where(StrategyRiskState.id == 1)
+            .values(
+                is_paused=False,
+                pause_reason=None,
+                paused_at=None,
+                peak_bankroll_cop=current_bankroll.quantize(_CENT, rounding=ROUND_HALF_UP),
+                consecutive_losing_days=0,
+                updated_at=now,
+            )
+        )
+
+
+def build_weekly_audit_report(
+    portfolios: pd.DataFrame,
+    legs: pd.DataFrame,
+    starting_bankroll: float | Decimal = Decimal("200000"),
+) -> dict[str, object]:
+    """Construye el reporte semanal anti-autoengaño con ROI vs EV, CLV y Z-score."""
+    settled_p = (
+        portfolios.loc[portfolios["status"] == "SETTLED"].copy()
+        if not portfolios.empty and "status" in portfolios
+        else pd.DataFrame()
+    )
+    settled_legs = (
+        legs.loc[legs["leg_status"].isin(["WON", "LOST"])].copy()
+        if not legs.empty and "leg_status" in legs
+        else pd.DataFrame()
+    )
+
+    bet_returns: list[float] = []
+    wins = 0
+    for row in settled_legs.itertuples(index=False):
+        won = getattr(row, "leg_status") == "WON"
+        odds = float(getattr(row, "frozen_odds"))
+        if won:
+            wins += 1
+            bet_returns.append(odds - 1.0)
+        else:
+            bet_returns.append(-1.0)
+
+    sig: StatisticalSignificanceReport = evaluate_statistical_significance(bet_returns)
+    win_rate = (wins / len(settled_legs)) if not settled_legs.empty else 0.0
+
+    total_staked = sum((_as_decimal(v, "Stake") for v in settled_p.get("total_stake_cop", [])), Decimal("0"))
+    total_profit = sum((_as_decimal(v, "Utilidad") for v in settled_p.get("net_profit_cop", []).dropna()), Decimal("0"))
+    realized_roi = float(total_profit / total_staked) if total_staked > 0 else 0.0
+
+    exp_ev_vals = settled_p["expected_ev_pct"].dropna().astype(float).tolist() if "expected_ev_pct" in settled_p else []
+    expected_ev = float(sum(exp_ev_vals) / len(exp_ev_vals)) if exp_ev_vals else 0.0
+
+    clv_vals = settled_legs["clv_pct"].dropna().astype(float).tolist() if "clv_pct" in settled_legs else []
+    avg_clv = float(sum(clv_vals) / len(clv_vals)) if clv_vals else None
+
+    current_bankroll = calculate_current_bankroll(portfolios, starting_bankroll)
+    peak_bankroll = max(_as_decimal(starting_bankroll, "Banca"), current_bankroll)
+    running = _as_decimal(starting_bankroll, "Banca")
+    if not settled_p.empty and "net_profit_cop" in settled_p:
+        for val in settled_p["net_profit_cop"].dropna():
+            running += _as_decimal(val, "Utilidad")
+            if running > peak_bankroll:
+                peak_bankroll = running
+    drawdown_pct = float(max(Decimal("0"), peak_bankroll - current_bankroll) / peak_bankroll) if peak_bankroll > 0 else 0.0
+
+    return {
+        "settled_journeys": len(settled_p),
+        "settled_bets": len(settled_legs),
+        "win_rate_pct": win_rate,
+        "realized_roi_pct": realized_roi,
+        "expected_ev_pct": expected_ev,
+        "roi_vs_ev_diff_pct": realized_roi - expected_ev,
+        "avg_clv_pct": avg_clv,
+        "clv_samples": len(clv_vals),
+        "drawdown_pct": drawdown_pct,
+        "z_score": sig.z_score,
+        "is_sufficient_sample": sig.is_sufficient_sample,
+        "is_statistically_significant": sig.is_statistically_significant,
+        "significance_verdict": sig.verdict,
+    }

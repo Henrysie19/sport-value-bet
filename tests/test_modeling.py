@@ -82,7 +82,8 @@ class EvaluationTests(unittest.TestCase):
         metrics, predictions = evaluate_competition(make_history())
 
         self.assertEqual(set(metrics["model"]), {
-            "Regresión logística",
+            "Meta-Modelo (Poisson + Logística Calibrada)",
+            "Baseline Poisson Dixon-Coles",
             "Baseline de frecuencias",
         })
         self.assertIn("2024", metrics.iloc[0]["test_seasons"])

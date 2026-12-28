@@ -1,6 +1,7 @@
 """Dashboard Streamlit de fixtures y backtesting 1X2."""
 
 from __future__ import annotations
+from decimal import Decimal
 from src.news import analizar_riesgo_noticias
 
 from datetime import datetime, timezone
@@ -37,12 +38,19 @@ from src.modeling import RESULT_LABELS, predict_upcoming
 from src.paper_trading import (
     PaperTradingSelection,
     build_bankroll_curve,
+    build_weekly_audit_report,
     calculate_current_bankroll,
     compare_settled_strategies,
     freeze_ladder_portfolio,
+    get_strategy_risk_status,
     read_paper_trading_records,
+    reset_circuit_breaker,
     settle_pending_portfolios,
     suggested_journey_stake,
+)
+from src.risk_management import (
+    DEFAULT_SHRINKAGE_WEIGHT,
+    evaluate_selection_risk,
 )
 from src.sources import DataSourceError
 from src.simulator import (
@@ -1283,10 +1291,22 @@ def _render_betting_simulator(
     st.session_state["_paper_last_suggested_budget"] = suggested_budget
     with info_column:
         balance_metrics = st.columns(2)
+        risk_status = get_strategy_risk_status(starting_bankroll=starting_bankroll)
         balance_metrics[0].metric(
             "Banca disponible",
             _format_cop(float(available_bankroll)),
+            delta=f"Drawdown {risk_status['drawdown_pct']:.1%}" if risk_status['drawdown_pct'] > 0 else "En pico",
+            delta_color="inverse",
         )
+        if risk_status["is_paused"]:
+            st.error(
+                f"🛑 ESTRATEGIA PAUSADA (Circuit Breaker): {risk_status['pause_reason']}"
+            )
+            if st.button("🔄 Reactivar estrategia manualmente", key="reset_circuit_breaker_btn"):
+                reset_circuit_breaker(starting_bankroll=starting_bankroll)
+                st.rerun()
+        elif risk_status["warning_reason"]:
+            st.warning(f"⚠️ {risk_status['warning_reason']}")
         balance_metrics[1].metric(
             "Monto sugerido por jornada (5%)",
             _format_cop(suggested_budget),
@@ -1776,29 +1796,124 @@ def _render_betting_simulator(
             st.error(f"No se pudo completar la estrategia escalera: {exc}")
         else:
             _render_ladder_results(ladder)
+            all_legs_to_audit = [
+                ("Motor/Cohete", sel) for sel in selected_paper_selections
+            ] + [("Escudo", shield_paper_selection)]
+            audit_rows = []
+            has_risk_warning = False
+            for tier_tag, leg_item in all_legs_to_audit:
+                tier_key = "shield" if tier_tag == "Escudo" else "single"
+                implied_market = 1.0 / float(leg_item.frozen_odds)
+                eval_res = evaluate_selection_risk(
+                    model_prob=float(leg_item.frozen_model_prob),
+                    market_no_vig_prob=implied_market,
+                    odds=float(leg_item.frozen_odds),
+                    bankroll_cop=Decimal(str(ladder.budget)),
+                    tier=tier_key,
+                    shrinkage_weight=DEFAULT_SHRINKAGE_WEIGHT,
+                )
+                if not eval_res.is_approved:
+                    has_risk_warning = True
+                audit_rows.append(
+                    {
+                        "Rol": tier_tag,
+                        "Partido": leg_item.match_label,
+                        "Sel.": leg_item.selection,
+                        "Cuota": round(float(leg_item.frozen_odds), 2),
+                        "Prob. Modelo": f"{float(leg_item.frozen_model_prob):.1%}",
+                        "Prob. Shrinkage": f"{eval_res.adjusted_probability:.1%}",
+                        "EV Ajustado": f"{eval_res.expected_ev_pct:+.1%}",
+                        "Filtro Riesgo": "✅ Aprobada" if eval_res.is_approved else f"⚠️ {eval_res.rejection_reason}",
+                    }
+                )
+            with st.expander("🛡️ Auditoría de Riesgo (Shrinkage + Cuota/EV Mínimo)", expanded=has_risk_warning):
+                st.dataframe(pd.DataFrame(audit_rows), hide_index=True, width="stretch")
+                if has_risk_warning:
+                    st.warning(
+                        "Al menos una selección tiene cuota o EV ajustado por debajo del umbral óptimo. "
+                        "Puedes continuar en Paper Trading para registrar el dato, o ajustar tus selecciones."
+                    )
             notes = st.text_input(
                 "Casa de apuestas (opcional)",
                 value="Wplay",
                 max_chars=80,
                 key="paper_trading_notes",
             )
-            if st.button(
-                "🔒 Congelar Portafolio en Paper Trading",
-                type="primary",
-                key="freeze_paper_trading_portfolio",
-            ):
-                try:
-                    portfolio_id = freeze_ladder_portfolio(
-                        ladder,
-                        [*selected_paper_selections, shield_paper_selection],
-                        notes=notes,
-                    )
-                except (SQLAlchemyError, RuntimeError, ValueError) as exc:
-                    st.error(f"No se pudo congelar el portafolio: {exc}")
-                else:
-                    st.success(
-                        f"Portafolio #{portfolio_id} congelado en Paper Trading."
-                    )
+            col_freeze_manual, col_freeze_auto = st.columns(2)
+            with col_freeze_manual:
+                if st.button(
+                    "🔒 Congelar Portafolio en Paper Trading",
+                    type="primary",
+                    key="freeze_paper_trading_portfolio",
+                    use_container_width=True,
+                ):
+                    try:
+                        portfolio_id = freeze_ladder_portfolio(
+                            ladder,
+                            [*selected_paper_selections, shield_paper_selection],
+                            notes=notes,
+                        )
+                    except (SQLAlchemyError, RuntimeError, ValueError) as exc:
+                        st.error(f"No se pudo congelar el portafolio: {exc}")
+                    else:
+                        st.success(
+                            f"Portafolio #{portfolio_id} congelado en Paper Trading ({notes or 'Manual'})."
+                        )
+            with col_freeze_auto:
+                if st.button(
+                    "🤖 Respaldo The Odds API (Auto-Congelar)",
+                    key="freeze_paper_trading_auto_backup",
+                    help="Congela el portafolio usando las cuotas actuales de The Odds API cuando no alcances a revisarlas en Wplay.",
+                    use_container_width=True,
+                ):
+                    try:
+                        portfolio_id = freeze_ladder_portfolio(
+                            ladder,
+                            [*selected_paper_selections, shield_paper_selection],
+                            notes="TheOddsAPI (Auto-Backup)",
+                        )
+                    except (SQLAlchemyError, RuntimeError, ValueError) as exc:
+                        st.error(f"No se pudo congelar el respaldo automático: {exc}")
+                    else:
+                        st.success(
+                            f"Portafolio #{portfolio_id} congelado como respaldo automático (TheOddsAPI)."
+                        )
+    _render_weekly_audit_section(
+        paper_portfolios=paper_portfolios,
+        paper_legs=paper_legs,
+        starting_bankroll=starting_bankroll,
+    )
+
+
+def _render_weekly_audit_section(
+    paper_portfolios: pd.DataFrame,
+    paper_legs: pd.DataFrame,
+    starting_bankroll: float,
+) -> None:
+    with st.expander("📊 Reporte Semanal Anti-Autoengaño (CLV, ROI vs. EV y Z-Score)", expanded=False):
+        report = build_weekly_audit_report(
+            portfolios=paper_portfolios,
+            legs=paper_legs,
+            starting_bankroll=starting_bankroll,
+        )
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Jornadas / Apuestas", f"{report['settled_journeys']} / {report['settled_bets']}")
+        c2.metric(
+            "ROI Realizado vs. EV",
+            f"{report['realized_roi_pct']:+.1%}",
+            delta=f"EV esp. {report['expected_ev_pct']:+.1%}",
+        )
+        clv_text = f"{report['avg_clv_pct']:+.2%}" if report["avg_clv_pct"] is not None else "Sin cierre aún"
+        c3.metric("CLV Promedio", clv_text, delta=f"{report['clv_samples']} muestras")
+        c4.metric("Z-Score (Mín. 100 ap.)", f"{report['z_score']:+.2f}")
+
+        if report["is_statistically_significant"]:
+            st.success(report["significance_verdict"])
+        else:
+            st.info(
+                f"🔬 {report['significance_verdict']} "
+                "No modifiques parámetros ni aumentes el stake hasta superar las 100 apuestas liquidadas."
+            )
 
 
 def _render_odds_panel(

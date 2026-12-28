@@ -14,6 +14,7 @@ import pandas as pd
 from dotenv import load_dotenv
 from sqlalchemy import (
     Date,
+    Boolean,
     DateTime,
     Float,
     ForeignKey,
@@ -209,6 +210,10 @@ class SimulatedPortfolio(Base):
     )
     roi_pct: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expected_ev_pct: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    kelly_suggested_stake_cop: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    strategy_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    pause_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class SimulatedTicket(Base):
@@ -250,6 +255,10 @@ class SimulatedTicketLeg(Base):
     frozen_odds: Mapped[Decimal] = mapped_column(Numeric(12, 4), nullable=False)
     frozen_model_prob: Mapped[Decimal] = mapped_column(Numeric(14, 10), nullable=False)
     leg_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    market_no_vig_prob: Mapped[Decimal | None] = mapped_column(Numeric(14, 10), nullable=True)
+    frozen_ev_pct: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    closing_odds: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    clv_pct: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
 
 
 class SimulatedPortfolioBenchmark(Base):
@@ -272,6 +281,24 @@ class SimulatedPortfolioBenchmark(Base):
         Numeric(18, 2), nullable=False
     )
     calculated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class StrategyRiskState(Base):
+    __tablename__ = "strategy_risk_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    is_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    pause_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    peak_bankroll_cop: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, server_default="200000"
+    )
+    consecutive_losing_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default="0"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
@@ -354,6 +381,23 @@ def create_schema(engine: Engine | None = None) -> None:
                     "WHERE venue_source_url IS NULL"
                 )
             )
+        for ddl in (
+            "ALTER TABLE simulated_portfolios ADD COLUMN IF NOT EXISTS expected_ev_pct NUMERIC(12, 6)",
+            "ALTER TABLE simulated_portfolios ADD COLUMN IF NOT EXISTS kelly_suggested_stake_cop NUMERIC(18, 2)",
+            "ALTER TABLE simulated_portfolios ADD COLUMN IF NOT EXISTS strategy_paused BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE simulated_portfolios ADD COLUMN IF NOT EXISTS pause_reason TEXT",
+            "ALTER TABLE simulated_ticket_legs ADD COLUMN IF NOT EXISTS market_no_vig_prob NUMERIC(14, 10)",
+            "ALTER TABLE simulated_ticket_legs ADD COLUMN IF NOT EXISTS frozen_ev_pct NUMERIC(12, 6)",
+            "ALTER TABLE simulated_ticket_legs ADD COLUMN IF NOT EXISTS closing_odds NUMERIC(12, 4)",
+            "ALTER TABLE simulated_ticket_legs ADD COLUMN IF NOT EXISTS clv_pct NUMERIC(12, 6)",
+        ):
+            connection.execute(text(ddl))
+        connection.execute(
+            text(
+                "INSERT INTO strategy_risk_state (id, is_paused, peak_bankroll_cop, consecutive_losing_days) "
+                "VALUES (1, FALSE, 200000, 0) ON CONFLICT (id) DO NOTHING"
+            )
+        )
 
 
 def _records(frame: pd.DataFrame) -> list[dict[str, Any]]:
@@ -751,6 +795,18 @@ def insert_forecasts_once(
 ) -> int:
     if predictions.empty:
         return 0
+    optional_goal_cols = (
+        "predicted_home_goals",
+        "predicted_away_goals",
+        "expected_home_goals",
+        "expected_away_goals",
+    )
+    if any(col not in predictions.columns for col in optional_goal_cols):
+        predictions = predictions.copy()
+        for col in optional_goal_cols:
+            if col not in predictions.columns:
+                predictions[col] = None
+
     required = {
         "source_id",
         "predicted_result",

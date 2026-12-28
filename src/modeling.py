@@ -1,20 +1,21 @@
-"""Features temporales, backtesting y probabilidades 1X2."""
+"""Features temporales unificadas (Dixon-Coles Poisson + Elo), backtesting y probabilidades 1X2."""
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
 from datetime import date
+import math
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, log_loss
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
-
-from .transform import estimate_poisson_scorelines
 
 
 FEATURE_COLUMNS = (
@@ -26,6 +27,10 @@ FEATURE_COLUMNS = (
     "rest_difference",
     "home_matches_log",
     "away_matches_log",
+    "poisson_home_prob",
+    "poisson_draw_prob",
+    "poisson_away_prob",
+    "poisson_xg_diff",
 )
 RESULT_LABELS = ("home_win", "draw", "away_win")
 RESULT_NAMES = {
@@ -35,6 +40,8 @@ RESULT_NAMES = {
 }
 HOME_ADVANTAGE_ELO = 60.0
 ELO_K_FACTOR = 20.0
+DIXON_COLES_RHO = -0.10
+MAX_POISSON_GOALS = 6
 
 
 @dataclass
@@ -43,7 +50,13 @@ class TeamState:
     points: deque[int] | None = None
     goals_for: deque[int] | None = None
     goals_against: deque[int] | None = None
+    home_for: deque[int] | None = None
+    home_against: deque[int] | None = None
+    away_for: deque[int] | None = None
+    away_against: deque[int] | None = None
     matches: int = 0
+    home_matches: int = 0
+    away_matches: int = 0
     last_played: date | None = None
 
     def __post_init__(self) -> None:
@@ -53,6 +66,34 @@ class TeamState:
             self.goals_for = deque(maxlen=5)
         if self.goals_against is None:
             self.goals_against = deque(maxlen=5)
+        if self.home_for is None:
+            self.home_for = deque(maxlen=8)
+        if self.home_against is None:
+            self.home_against = deque(maxlen=8)
+        if self.away_for is None:
+            self.away_for = deque(maxlen=8)
+        if self.away_against is None:
+            self.away_against = deque(maxlen=8)
+
+
+@dataclass
+class LeagueState:
+    home_goals: deque[int] | None = None
+    away_goals: deque[int] | None = None
+
+    def __post_init__(self) -> None:
+        if self.home_goals is None:
+            self.home_goals = deque(maxlen=250)
+        if self.away_goals is None:
+            self.away_goals = deque(maxlen=250)
+
+    @property
+    def avg_home_goals(self) -> float:
+        return max(float(np.mean(self.home_goals)), 0.6) if self.home_goals else 1.45
+
+    @property
+    def avg_away_goals(self) -> float:
+        return max(float(np.mean(self.away_goals)), 0.5) if self.away_goals else 1.15
 
 
 def _validate_history(matches: pd.DataFrame) -> pd.DataFrame:
@@ -80,8 +121,16 @@ def _validate_history(matches: pd.DataFrame) -> pd.DataFrame:
     frame["home_goals"] = pd.to_numeric(frame["home_goals"], errors="coerce")
     frame["away_goals"] = pd.to_numeric(frame["away_goals"], errors="coerce")
     if (
-        frame[["match_date", "match_day", "source_id", "competition_key",
-               "home_team", "away_team", "home_team_key", "away_team_key"]]
+        frame[[
+            "match_date",
+            "match_day",
+            "source_id",
+            "competition_key",
+            "home_team",
+            "away_team",
+            "home_team_key",
+            "away_team_key",
+        ]]
         .isna()
         .any()
         .any()
@@ -116,12 +165,79 @@ def _recent_average(values: deque[int] | None, default: float) -> float:
     return float(np.mean(values))
 
 
+def _dixon_coles_matrix(
+    lambda_home: float,
+    lambda_away: float,
+    rho: float = DIXON_COLES_RHO,
+    max_goals: int = MAX_POISSON_GOALS,
+) -> np.ndarray:
+    lh = float(np.clip(lambda_home, 0.2, 4.5))
+    la = float(np.clip(lambda_away, 0.2, 4.5))
+    probs_h = np.array([math.exp(-lh) * (lh**i) / math.factorial(i) for i in range(max_goals + 1)])
+    probs_a = np.array([math.exp(-la) * (la**j) / math.factorial(j) for j in range(max_goals + 1)])
+    matrix = np.outer(probs_h, probs_a)
+
+    tau_00 = max(0.0, 1.0 - lh * la * rho)
+    tau_10 = max(0.0, 1.0 + la * rho)
+    tau_01 = max(0.0, 1.0 + lh * rho)
+    tau_11 = max(0.0, 1.0 - rho)
+
+    matrix[0, 0] *= tau_00
+    matrix[1, 0] *= tau_10
+    matrix[0, 1] *= tau_01
+    matrix[1, 1] *= tau_11
+
+    total = matrix.sum()
+    return matrix / total if total > 0 else matrix
+
+
+def _compute_poisson_signals(
+    home: TeamState,
+    away: TeamState,
+    league: LeagueState,
+) -> tuple[float, float, float, float, str | None]:
+    avg_h = league.avg_home_goals
+    avg_a = league.avg_away_goals
+
+    n_h = len(home.home_for) if home.home_for else 0
+    n_a = len(away.away_for) if away.away_for else 0
+
+    h_scored = (sum(home.home_for) + 2.0 * avg_h) / (n_h + 2.0) if home.home_for is not None else avg_h
+    h_conceded = (sum(home.home_against) + 2.0 * avg_a) / (n_h + 2.0) if home.home_against is not None else avg_a
+    a_scored = (sum(away.away_for) + 2.0 * avg_a) / (n_a + 2.0) if away.away_for is not None else avg_a
+    a_conceded = (sum(away.away_against) + 2.0 * avg_h) / (n_a + 2.0) if away.away_against is not None else avg_h
+
+    home_attack = h_scored / avg_h
+    home_defense = h_conceded / avg_a
+    away_attack = a_scored / avg_a
+    away_defense = a_conceded / avg_h
+
+    lambda_home = avg_h * home_attack * away_defense
+    lambda_away = avg_a * away_attack * home_defense
+
+    matrix = _dixon_coles_matrix(lambda_home, lambda_away)
+    p_home = float(np.tril(matrix, -1).sum())
+    p_draw = float(np.trace(matrix))
+    p_away = float(np.triu(matrix, 1).sum())
+
+    if home.home_matches >= 5 and away.away_matches >= 5:
+        best_i, best_j = np.unravel_index(int(np.argmax(matrix)), matrix.shape)
+        scoreline: str | None = f"{best_i}-{best_j}"
+    else:
+        scoreline = None
+
+    return p_home, p_draw, p_away, float(lambda_home - lambda_away), scoreline
+
+
 def _pregame_features(
     home_key: str,
     away_key: str,
     match_day: date,
     states: dict[str, TeamState],
-) -> dict[str, float]:
+    league: LeagueState | None = None,
+) -> dict[str, Any]:
+    if league is None:
+        league = LeagueState()
     home = _state(states, home_key)
     away = _state(states, away_key)
     home_points = _recent_average(home.points, 1.0)
@@ -140,22 +256,31 @@ def _pregame_features(
         if away.last_played is not None
         else 7
     )
+    p_home, p_draw, p_away, xg_diff, expected_score = _compute_poisson_signals(
+        home, away, league
+    )
     return {
-        "elo_difference": (
-            home.elo + HOME_ADVANTAGE_ELO - away.elo
-        ) / 400.0,
+        "elo_difference": (home.elo + HOME_ADVANTAGE_ELO - away.elo) / 400.0,
         "form_difference": home_points - away_points,
-        "goal_difference_form": (home_for - home_against)
-        - (away_for - away_against),
+        "goal_difference_form": (home_for - home_against) - (away_for - away_against),
         "scoring_difference": home_for - away_for,
         "conceding_difference": away_against - home_against,
         "rest_difference": (home_rest - away_rest) / 7.0,
         "home_matches_log": float(np.log1p(home.matches)),
         "away_matches_log": float(np.log1p(away.matches)),
+        "poisson_home_prob": p_home,
+        "poisson_draw_prob": p_draw,
+        "poisson_away_prob": p_away,
+        "poisson_xg_diff": xg_diff,
+        "predicted_score": expected_score,
     }
 
 
-def _apply_result(match: Any, states: dict[str, TeamState]) -> None:
+def _apply_result(
+    match: Any,
+    states: dict[str, TeamState],
+    league: LeagueState | None = None,
+) -> None:
     home_key = match.home_team_key
     away_key = match.away_team_key
     home = _state(states, home_key)
@@ -181,10 +306,28 @@ def _apply_result(match: Any, states: dict[str, TeamState]) -> None:
     home.goals_against.append(match.away_goals)
     away.goals_for.append(match.away_goals)
     away.goals_against.append(match.home_goals)
+
+    if home.home_for is not None:
+        home.home_for.append(match.home_goals)
+    if home.home_against is not None:
+        home.home_against.append(match.away_goals)
+    if away.away_for is not None:
+        away.away_for.append(match.away_goals)
+    if away.away_against is not None:
+        away.away_against.append(match.home_goals)
+
     home.matches += 1
     away.matches += 1
+    home.home_matches += 1
+    away.away_matches += 1
     home.last_played = match.match_day
     away.last_played = match.match_day
+
+    if league is not None:
+        if league.home_goals is not None:
+            league.home_goals.append(match.home_goals)
+        if league.away_goals is not None:
+            league.away_goals.append(match.away_goals)
 
 
 def _engineer_features(
@@ -232,6 +375,7 @@ def _engineer_features(
     engineered: list[dict[str, Any]] = []
     for _, competition_rows in combined.groupby("competition_key", sort=False):
         states: dict[str, TeamState] = {}
+        league = LeagueState()
         competition_rows = competition_rows.sort_values(
             ["match_day", "match_date", "source_id"]
         )
@@ -242,6 +386,7 @@ def _engineer_features(
                     match.away_team_key,
                     match.match_day,
                     states,
+                    league,
                 )
                 engineered.append(
                     {
@@ -264,7 +409,7 @@ def _engineer_features(
                 )
             for match in day_rows.itertuples(index=False):
                 if bool(match.is_history_row):
-                    _apply_result(match, states)
+                    _apply_result(match, states, league)
     result = pd.DataFrame(engineered)
     return result.sort_values(["match_date", "source_id"]).reset_index(drop=True)
 
@@ -295,15 +440,34 @@ def _split_backtest(features: pd.DataFrame) -> tuple[pd.Series, pd.Series, str]:
 
 
 def _fit_classifier(train: pd.DataFrame) -> Any:
-    classes = set(train["target"].astype(int).unique())
-    if classes != {0, 1, 2}:
+    ordered_train = train.sort_values(["match_day", "match_date", "source_id"])
+    y = ordered_train["target"].astype(int).to_numpy()
+    if set(np.unique(y)) != {0, 1, 2}:
         raise ValueError("El conjunto de entrenamiento debe contener los tres resultados 1X2.")
-    pipeline = make_pipeline(
+
+    X = ordered_train.loc[:, FEATURE_COLUMNS]
+    base_estimator = make_pipeline(
         StandardScaler(),
-        LogisticRegression(max_iter=1000, random_state=42),
+        LogisticRegression(C=0.5, max_iter=1000, random_state=42),
     )
-    pipeline.fit(train.loc[:, FEATURE_COLUMNS], train["target"].astype(int))
-    return pipeline
+
+    if len(ordered_train) >= 90:
+        tscv = TimeSeriesSplit(n_splits=3)
+        splits = list(tscv.split(X))
+        if all(
+            len(np.unique(y[tr])) == 3 and len(np.unique(y[va])) == 3
+            for tr, va in splits
+        ):
+            calibrated = CalibratedClassifierCV(
+                estimator=base_estimator,
+                method="sigmoid",
+                cv=splits,
+            )
+            calibrated.fit(X, y)
+            return calibrated
+
+    base_estimator.fit(X, y)
+    return base_estimator
 
 
 def _metric_row(
@@ -338,7 +502,7 @@ def _metric_row(
 
 
 def evaluate_competition(matches: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Compara regresión logística con el baseline de frecuencias históricas."""
+    """Compara el Meta-Modelo Unificado contra Poisson Dixon-Coles y Frecuencias."""
     features = build_pregame_features(matches)
     train_mask, test_mask, method = _split_backtest(features)
     history = features.loc[features["is_history"]].copy()
@@ -353,15 +517,28 @@ def evaluate_competition(matches: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFr
     y_test = testing["target"].astype(int).to_numpy()
     model = _fit_classifier(training)
     model_probabilities = model.predict_proba(testing.loc[:, FEATURE_COLUMNS])
+    poisson_probabilities = testing.loc[
+        :, ["poisson_home_prob", "poisson_draw_prob", "poisson_away_prob"]
+    ].to_numpy(dtype=float)
+
     prior = np.bincount(y_train, minlength=3).astype(float)
     prior /= prior.sum()
     baseline_probabilities = np.tile(prior, (len(testing), 1))
 
     metric_rows = [
         _metric_row(
-            "Regresión logística",
+            "Meta-Modelo (Poisson + Logística Calibrada)",
             y_test,
             model_probabilities,
+            y_train,
+            training,
+            testing,
+            method,
+        ),
+        _metric_row(
+            "Baseline Poisson Dixon-Coles",
+            y_test,
+            poisson_probabilities,
             y_train,
             training,
             testing,
@@ -392,10 +569,12 @@ def evaluate_competition(matches: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFr
             "home_team",
             "away_team",
             "target",
+            "predicted_score",
         ],
     ].copy()
     for index, label in enumerate(RESULT_LABELS):
         predictions[f"{label}_probability"] = model_probabilities[:, index]
+        predictions[f"poisson_{label}_probability"] = poisson_probabilities[:, index]
         predictions[f"baseline_{label}_probability"] = baseline_probabilities[:, index]
     predictions["actual_result"] = predictions["target"].map(RESULT_NAMES)
     predictions["predicted_result"] = [
@@ -437,6 +616,7 @@ def predict_upcoming(
                 "away_team",
                 "home_matches_log",
                 "away_matches_log",
+                "predicted_score",
             ],
         ].copy()
         predictions["history_through"] = latest_history_day
@@ -453,47 +633,6 @@ def predict_upcoming(
         results.append(predictions)
     if not results:
         return pd.DataFrame()
-    predictions = pd.concat(results, ignore_index=True).sort_values(
+    return pd.concat(results, ignore_index=True).sort_values(
         ["match_date", "competition_key"], ignore_index=True
-    )
-    score_history = matches.loc[
-        :,
-        [
-            "competition",
-            "match_date",
-            "home_team_key",
-            "away_team_key",
-            "home_goals",
-            "away_goals",
-        ],
-    ].rename(
-        columns={
-            "home_team_key": "home_team",
-            "away_team_key": "away_team",
-        }
-    )
-    score_fixtures = fixtures.loc[
-        :,
-        [
-            "source_id",
-            "competition",
-            "commence_time",
-            "home_team_key",
-            "away_team_key",
-        ],
-    ].rename(
-        columns={
-            "source_id": "event_id",
-            "home_team_key": "home_team",
-            "away_team_key": "away_team",
-        }
-    )
-    scorelines = estimate_poisson_scorelines(score_history, score_fixtures).rename(
-        columns={"event_id": "source_id"}
-    )
-    return predictions.merge(
-        scorelines,
-        on="source_id",
-        how="left",
-        validate="one_to_one",
     )
